@@ -144,9 +144,9 @@ curl -fsSL https://raw.githubusercontent.com/Scratch-net/telego/main/examples/ga
 
 The script generates the secret, requests the first certificate, starts the services, and prints the proxy links.
 
-By default, MTProxy and WEB share public port 443. Add `--mtproxy-port 9443` to keep WEB on 443 and move MTProxy.
+By default, WEB clients use `proxy.example.com:443` and MTProxy clients use `proxy.example.com:9443`.
 
-With this option, WEB clients use `proxy.example.com:443`. MTProxy clients use `proxy.example.com:9443`.
+Add `--mtproxy-port 443` to put both on public port 443.
 
 Add `--no-web` to install MTProxy without the WEB listener. The gateway keeps the ordinary TLS probe site.
 

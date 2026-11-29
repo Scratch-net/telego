@@ -94,7 +94,7 @@ type Config struct {
 	SpliceHost          string
 	SplicePort          int
 	SpliceProxyProtocol int           // 0 = off, 1 = v1 (text), 2 = v2 (binary)
-	SpliceIdleTimeout   time.Duration // Idle timeout for splice connections (default 30s)
+	SpliceIdleTimeout   time.Duration // Idle timeout for splice connections (default 5m)
 
 	// Domains are extra cover domains. Empty keeps the single MaskHost.
 	Domains []TLSDomain

@@ -44,7 +44,7 @@
 
 Before installation, point a DNS hostname at the VPS.
 
-Make sure that Docker is available and public TCP ports 80 and 443 are free. Then run:
+Make sure that Docker is available and public TCP ports 80, 443, and 9443 are free. Then run:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Scratch-net/telego/main/examples/gateway/install.sh \
@@ -55,7 +55,7 @@ The installer configures Telego, Nginx, the TLS certificate, automatic renewal, 
 
 The installer selects the `https` carrier, because some filtered networks break WebSocket connections. ME starts automatically and uses direct routing until its connections are ready.
 
-By default, MTProxy and WEB share port 443. Use `--mtproxy-port 9443` to keep WEB on 443 and move MTProxy.
+By default, WEB uses port 443 and MTProxy uses port 9443. Use `--mtproxy-port 443` to put both on port 443.
 
 Add `--no-web` if you only need MTProxy and the ordinary probe site.
 
@@ -469,7 +469,7 @@ mask-host = "www.google.com"  # Host to mimic (SNI validation, proxy links)
 # splice-host = "127.0.0.1"   # Forward unrecognized clients here (default: mask-host)
 # splice-port = 8080          # Splice port (default: mask-port)
 # splice-proxy-protocol = 1   # PROXY protocol to splice: 0=off, 1=v1(text), 2=v2(binary)
-# splice-idle-timeout = "30s" # Idle timeout for spliced connections (default: 30s)
+# splice-idle-timeout = "5m"  # Idle timeout for spliced connections (default: 5m)
 # fake-cert-size = 0          # Fake cert record size; 0 = auto-match mask host (clamp 256..16384)
 # mask-sni-safelist = ["www.microsoft.com"]  # Probes with these SNIs front to that domain (off = empty)
 # profile-cache-dir = "/var/lib/telego"     # Last good ServerHello profile on disk. Default: $STATE_DIRECTORY or /var/lib/telego. "off" = off

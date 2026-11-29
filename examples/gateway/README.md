@@ -35,10 +35,17 @@ The WEB proxy always uses `proxy.example.com:443`. The `--mtproxy-port` option c
 
 | Layout | Command option | WEB client address | MTProxy client address |
 |---|---|---|---|
-| Shared port | None | `proxy.example.com:443` | `proxy.example.com:443` |
-| Separate ports | `--mtproxy-port 9443` | `proxy.example.com:443` | `proxy.example.com:9443` |
+| Separate ports | None | `proxy.example.com:443` | `proxy.example.com:9443` |
+| Shared port | `--mtproxy-port 443` | `proxy.example.com:443` | `proxy.example.com:443` |
 | MTProxy only | `--no-web` | Disabled | `proxy.example.com:443` by default |
 | MTProxy only on 9443 | `--no-web --mtproxy-port 9443` | Disabled | `proxy.example.com:9443` |
+
+With separate ports, Nginx accepts WEB connections on port 443 directly.
+With the shared port, Telego accepts all connections on port 443 and forwards WEB connections to Nginx.
+Some networks block the port of a detected MTProxy connection, and then WEB on the shared port fails too.
+
+An existing installation keeps its MTProxy port when you run the installer again.
+Gateways from installers before this change use the shared port.
 
 Use any free TCP port from 1 through 65535 for `--mtproxy-port`, except port 80.
 
@@ -120,17 +127,17 @@ curl -fsSL https://raw.githubusercontent.com/Scratch-net/telego/main/examples/ga
       --carrier https-lanes
 ```
 
-To keep WEB on port 443 and move MTProxy to port 9443, run:
+To use port 443 for both WEB and MTProxy, run:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Scratch-net/telego/main/examples/gateway/install.sh \
   | sh -s -- \
       --domain proxy.example.com \
       --email admin@example.com \
-      --mtproxy-port 9443
+      --mtproxy-port 443
 ```
 
-For this example, permit inbound TCP connections on ports 80, 443, and 9443.
+For this example, permit inbound TCP connections on ports 80 and 443.
 
 To install MTProxy without WEB, add `--no-web`:
 
@@ -253,7 +260,7 @@ If the image is pinned, include the selected `--image` value.
 
 For an installation that uses the previous `https-lanes` default, include `--carrier https-lanes` when you rerun the installer.
 
-For the default shared-port layout, run:
+The installer keeps the saved MTProxy port. For a default installation, run:
 
 ```bash
 TELEGO_GATEWAY_DIR="$PWD" ./install.sh \

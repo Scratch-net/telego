@@ -9,7 +9,8 @@ carrier=https
 carrier_set=false
 telego_image=scratchnet/telego:latest
 web_enabled=true
-mtproxy_port=443
+mtproxy_port=
+mtproxy_port_set=false
 internal_mtproxy_port=9443
 
 usage() {
@@ -17,7 +18,7 @@ usage() {
         "Usage: ./setup.sh --domain HOSTNAME --email ADDRESS [options]" \
         "" \
         "Options:" \
-        "  --mtproxy-port PORT  Public MTProxy port (default: 443)" \
+        "  --mtproxy-port PORT  Public MTProxy port (default: 9443, or 443 with --no-web)" \
         "  --no-web             Disable the Telegram WEB proxy" \
         "  --carrier MODE       https (default), https-lanes, websocket, or websocket-lanes" \
         "  --image IMAGE        Telego image (default: scratchnet/telego:latest)" \
@@ -109,6 +110,7 @@ while [ "$#" -gt 0 ]; do
         --mtproxy-port)
             need_value "$@"
             mtproxy_port=$2
+            mtproxy_port_set=true
             shift 2
             ;;
         --no-web)
@@ -133,6 +135,17 @@ done
 
 if ! valid_hostname "$domain"; then
     fail "--domain must be a lowercase DNS hostname"
+fi
+# An existing installation keeps its port. Gateways from older installers
+# have no port state and always use the shared port 443.
+if [ "$mtproxy_port_set" = false ]; then
+    if [ -f "$state_root/mtproxy-port" ]; then
+        IFS= read -r mtproxy_port < "$state_root/mtproxy-port"
+    elif [ "$web_enabled" != true ] || [ -f "$state_root/telego/config.toml" ]; then
+        mtproxy_port=443
+    else
+        mtproxy_port=9443
+    fi
 fi
 if ! valid_port "$mtproxy_port"; then
     fail "--mtproxy-port must be an integer from 1 through 65535"

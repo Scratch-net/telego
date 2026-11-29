@@ -39,11 +39,15 @@ func dialSpliceTarget(ctx context.Context, address string) (net.Conn, error) {
 	return netx.NewDialer().DialContext(ctx, "tcp", address)
 }
 
+// defaultSpliceIdleTimeout exceeds common web server keep-alive timeouts, so
+// the splice target closes an idle connection first, as it would without Telego.
+const defaultSpliceIdleTimeout = 5 * time.Minute
+
 func (h *ProxyHandler) spliceIdleTimeout() time.Duration {
 	if h.config.SpliceIdleTimeout > 0 {
 		return h.config.SpliceIdleTimeout
 	}
-	return 30 * time.Second
+	return defaultSpliceIdleTimeout
 }
 
 func (h *ProxyHandler) startSplice(client clientEndpoint, ctx *ConnContext) gnet.Action {

@@ -95,7 +95,7 @@ type TLSFrontingConfig struct {
 	SpliceHost          string   `toml:"splice-host"`
 	SplicePort          int      `toml:"splice-port"`
 	SpliceProxyProtocol int      `toml:"splice-proxy-protocol"` // 0=off, 1=v1, 2=v2
-	SpliceIdleTimeout   Duration `toml:"splice-idle-timeout"`   // Idle timeout for splice connections (default 30s)
+	SpliceIdleTimeout   Duration `toml:"splice-idle-timeout"`   // Idle timeout for splice connections (default 5m)
 
 	// Anti-DPI record shaping on the proxy->client direction.
 	// Pointers so an absent TOML key keeps the gproxy.DefaultConfig() default (true).

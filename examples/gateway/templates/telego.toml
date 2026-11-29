@@ -11,6 +11,8 @@ cert-port = 8444
 splice-host = "127.0.0.1"
 splice-port = 8443
 splice-proxy-protocol = 2
+# Nginx closes idle connections first, as it does without Telego.
+splice-idle-timeout = "5m"
 
 [web-proxy]
 enabled = true

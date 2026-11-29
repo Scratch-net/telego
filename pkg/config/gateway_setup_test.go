@@ -20,14 +20,25 @@ func TestGatewaySetupACMEWebrootPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const separatePorts = "      - \"443:443\"\n      - \"9443:9443\"\n"
+	const sharedPort = "      - \"443:9443\"\n"
+	const legacySharedPort = "      - \"443:443\"\n"
 	for _, test := range []struct {
-		name    string
-		repeat  bool
-		carrier string
+		name     string
+		repeat   bool
+		carrier  string
+		first    []string // extra options for the first run of a repeat
+		legacy   bool     // remove the port state, as an older installer left it
+		mappings string
+		port     string
 	}{
-		{name: "fresh", carrier: "https"},
-		{name: "repair_existing_private_webroot", repeat: true, carrier: "websocket"},
-		{name: "preserve_existing_lanes", repeat: true, carrier: "websocket-lanes"},
+		{name: "fresh", carrier: "https", mappings: separatePorts, port: "9443"},
+		{name: "repair_existing_private_webroot", repeat: true, carrier: "websocket", mappings: separatePorts, port: "9443"},
+		{name: "preserve_existing_lanes", repeat: true, carrier: "websocket-lanes", mappings: separatePorts, port: "9443"},
+		{name: "preserve_shared_port", repeat: true, carrier: "https", first: []string{"--mtproxy-port", "443"},
+			mappings: sharedPort, port: "443"},
+		{name: "legacy_shared_port", repeat: true, carrier: "https", first: []string{"--mtproxy-port", "443"},
+			legacy: true, mappings: legacySharedPort},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -74,7 +85,14 @@ printf '%s\n' "$*" >> "$GATEWAY_TEST_DOCKER_LOG"
 			}
 			unchanged := make(map[string][]byte)
 			if test.repeat {
-				runSetup("--carrier", test.carrier)
+				runSetup(append([]string{"--carrier", test.carrier}, test.first...)...)
+				if test.legacy {
+					for _, name := range []string{"web-enabled", "mtproxy-port", "internal-mtproxy-port"} {
+						if err := os.Remove(filepath.Join(root, "state", name)); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
 				for _, path := range []string{
 					"state/telego/config.toml", "state/links.txt", "state/carrier",
 					"state/nginx/nginx.conf", "state/nginx/gateway-server.conf",
@@ -87,6 +105,14 @@ printf '%s\n' "$*" >> "$GATEWAY_TEST_DOCKER_LOG"
 				}
 			}
 			runSetup()
+			if override := string(gatewaySetupRead(t, filepath.Join(root, "compose.override.yaml"))); !strings.HasSuffix(override, "      - \"80:80\"\n"+test.mappings) {
+				t.Errorf("compose.override.yaml port mappings:\n%s\nwant suffix:\n%s", override, test.mappings)
+			}
+			if !test.legacy {
+				if port := strings.TrimSpace(string(gatewaySetupRead(t, filepath.Join(root, "state/mtproxy-port")))); port != test.port {
+					t.Errorf("saved MTProxy port = %s, want %s", port, test.port)
+				}
+			}
 			gatewaySetupMode(t, filepath.Join(root, "state/letsencrypt/www"), 0o755)
 			gatewaySetupMode(t, filepath.Join(root, "state/site"), 0o755)
 			gatewaySetupMode(t, filepath.Join(root, "state/nginx/watch-certificate.sh"), 0o755)

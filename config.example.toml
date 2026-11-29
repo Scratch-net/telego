@@ -91,9 +91,10 @@ mask-host = "www.google.com"
 # 0 = off (default), 1 = v1 (text), 2 = v2 (binary)
 # splice-proxy-protocol = 1
 
-# Idle timeout for spliced (unrecognized) connections (default: 30s)
-# Shorter than authenticated connections since these are just decoy traffic.
-# splice-idle-timeout = "30s"
+# Idle timeout for spliced (unrecognized) connections (default: 5m)
+# Longer than common web server keep-alive timeouts, so the splice target
+# closes idle connections first, as it would without Telego.
+# splice-idle-timeout = "5m"
 
 # Size (bytes) of the fake encrypted-certificate record in the FakeTLS
 # ServerHello. 0 = auto: match the mask backend's real first cert-record size
