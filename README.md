@@ -1117,6 +1117,6 @@ This project was inspired by and builds upon ideas from:
 
 - **[mtg](https://github.com/9seconds/mtg)** by Sergey Arkhipov — The original Go MTProxy implementation
 - **[mtprotoproxy](https://github.com/alexbers/mtprotoproxy)** by Alexander Borzunov — Python reference implementation
-- **[telemt](https://github.com/nicksnet/telemt)** — High-performance Rust MTProxy implementation
+- **[telemt](https://github.com/telemt/telemt)** — High-performance Rust MTProxy implementation
 
 ---

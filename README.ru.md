@@ -385,4 +385,4 @@ make build
 
 - **[mtg](https://github.com/9seconds/mtg)** — оригинальная Go-реализация MTProxy
 - **[mtprotoproxy](https://github.com/alexbers/mtprotoproxy)** — Python референсная реализация
-- **[telemt](https://github.com/nicksnet/telemt)** — высокопроизводительная Rust-реализация
+- **[telemt](https://github.com/telemt/telemt)** — высокопроизводительная Rust-реализация
