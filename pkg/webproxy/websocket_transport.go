@@ -348,6 +348,7 @@ type webSocketConnection struct {
 	asyncWritePending   bool
 	uplinkPending       int
 	livenessExpired     bool
+	readPaused          bool // owner-only: the next frame waits for a pending uplink
 	controlInputBytes   int
 	controlOutputItems  int
 	current             *webSocketOutbound
@@ -483,6 +484,31 @@ func (w *webSocketConnection) boundUnreadInput(
 	}
 	_, err := connection.Discard(buffered)
 	return true, err
+}
+
+// pauseReadForUplink keeps a frame that the input budgets cannot admit in
+// gnet's input buffer and stops socket reads. A pending uplink releases its
+// input budget when it finishes, and its result wakes the owner, which then
+// resumes reads and retries the frame. Without a pending uplink, nothing
+// wakes the owner, so it returns false and the caller closes the connection.
+func (w *webSocketConnection) pauseReadForUplink(connection gnet.Conn) bool {
+	if w.uplinkPending == 0 {
+		return false
+	}
+	controller, ok := connection.(gnet.ReadController)
+	if !ok || controller.PauseRead() != nil {
+		return false
+	}
+	w.readPaused = true
+	return true
+}
+
+func (w *webSocketConnection) resumeRead(connection gnet.Conn) error {
+	if !w.readPaused {
+		return nil
+	}
+	w.readPaused = false
+	return connection.(gnet.ReadController).ResumeRead()
 }
 
 func (w *webSocketConnection) hasDenseControlSuffix(input []byte) bool {
@@ -952,6 +978,10 @@ uplinkResults:
 				return gnet.Close
 			}
 			transport.uplinkPending--
+			// The finished uplink released its input budget. Retry the held frame.
+			if err := transport.resumeRead(connection); err != nil {
+				return gnet.Close
+			}
 			if result.code != 0 {
 				transport.noteClose("uplink_error", result.code)
 				if !transport.beginClose(connection, result.code, nil) {
@@ -1036,16 +1066,18 @@ uplinkResults:
 		return action
 	}
 	if decodeErr != nil {
-		code := ws.StatusProtocolError
-		switch {
-		case errors.Is(decodeErr, errWebSocketTooLarge):
-			code = ws.StatusMessageTooBig
-		case errors.Is(decodeErr, errWebSocketResource):
-			code = ws.StatusInternalServerError
-		}
-		transport.noteClose("decode_error", code)
-		if !transport.beginClose(connection, code, nil) {
-			return gnet.Close
+		if !errors.Is(decodeErr, errWebSocketResource) || !transport.pauseReadForUplink(connection) {
+			code := ws.StatusProtocolError
+			switch {
+			case errors.Is(decodeErr, errWebSocketTooLarge):
+				code = ws.StatusMessageTooBig
+			case errors.Is(decodeErr, errWebSocketResource):
+				code = ws.StatusInternalServerError
+			}
+			transport.noteClose("decode_error", code)
+			if !transport.beginClose(connection, code, nil) {
+				return gnet.Close
+			}
 		}
 	} else if emitted {
 		switch message.typeID {
@@ -1103,7 +1135,7 @@ uplinkResults:
 			}
 		}
 	}
-	if consumed != 0 && connection.InboundBuffered() != 0 && transport.phase == webSocketOpen {
+	if consumed != 0 && connection.InboundBuffered() != 0 && transport.phase == webSocketOpen && !transport.readPaused {
 		buffered := connection.InboundBuffered()
 		peeked, peekErr := connection.Peek(min(buffered, maxWebSocketPayloadBytesPerTraffic))
 		if peekErr != nil {
