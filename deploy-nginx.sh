@@ -7,6 +7,8 @@ EMAIL=""
 TELEGO_DIR="$HOME/telego"
 TELEGO_CONFIG="config.toml"
 PORT=443
+NGINX_IMAGE="nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae"
+CERTBOT_IMAGE="certbot/certbot:v5.11.0@sha256:4f127fb6dd85678252f90895a50ff724508d0623f159c8c846fb4203a012b430"
 
 # --- Parse arguments ---
 usage() {
@@ -152,7 +154,7 @@ if [ ! -d "$TELEGO_DIR/certbot/conf/live/$DOMAIN" ]; then
         -p 80:80 \
         -v "$TELEGO_DIR/certbot/conf:/etc/letsencrypt" \
         -v "$TELEGO_DIR/certbot/www:/var/www/certbot" \
-        certbot/certbot certonly --standalone \
+        "$CERTBOT_IMAGE" certonly --standalone \
         -d "$DOMAIN" --agree-tos -m "$EMAIL" --non-interactive
 else
     echo "=== Certificate already exists, skipping ==="
@@ -172,7 +174,7 @@ docker run -d \
     --log-opt max-size=10m \
     --log-opt max-file=3 \
     --restart unless-stopped \
-    nginx:alpine
+    "$NGINX_IMAGE"
 
 # --- Step 4: Start telego ---
 echo "=== Starting telego ==="
@@ -193,7 +195,7 @@ docker run -d \
 # Certbot sets a marker only after it renews a certificate. The marker stays
 # in place if Nginx validation or reload fails, so the next run tries again.
 RENEW_MARKER="$TELEGO_DIR/certbot/conf/.telego-renewed"
-CRON_CMD="0 3 * * * docker run --rm -v \"$TELEGO_DIR/certbot/conf:/etc/letsencrypt\" -v \"$TELEGO_DIR/certbot/www:/var/www/certbot\" certbot/certbot renew --webroot -w /var/www/certbot --quiet --deploy-hook \"touch /etc/letsencrypt/.telego-renewed\" && if [ -f \"$RENEW_MARKER\" ]; then docker exec telego-nginx nginx -t && docker exec telego-nginx nginx -s reload && rm -f \"$RENEW_MARKER\"; fi # telego-cert-renew"
+CRON_CMD="0 3 * * * docker run --rm -v \"$TELEGO_DIR/certbot/conf:/etc/letsencrypt\" -v \"$TELEGO_DIR/certbot/www:/var/www/certbot\" $CERTBOT_IMAGE renew --webroot -w /var/www/certbot --quiet --deploy-hook \"touch /etc/letsencrypt/.telego-renewed\" && if [ -f \"$RENEW_MARKER\" ]; then docker exec telego-nginx nginx -t && docker exec telego-nginx nginx -s reload && rm -f \"$RENEW_MARKER\"; fi # telego-cert-renew"
 (crontab -l 2>/dev/null | grep -v -E 'docker stop telego-nginx.*certbot/certbot renew|# telego-cert-renew$' || true; echo "$CRON_CMD") | crontab -
 echo "=== Installed cert renewal cron job ==="
 

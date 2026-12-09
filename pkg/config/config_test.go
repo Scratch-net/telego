@@ -1569,8 +1569,15 @@ func TestDeployNginxOperationalContracts(t *testing.T) {
 	if strings.Contains(deployText, "docker stop telego-nginx &&") {
 		t.Fatal("deployment script stops Nginx for certificate renewal")
 	}
+	for _, image := range []string{`NGINX_IMAGE="nginx:`, `CERTBOT_IMAGE="certbot/certbot:`} {
+		start := strings.Index(deployText, image)
+		end := start + strings.IndexByte(deployText[max(start, 0):], '\n')
+		if start < 0 || end < start || !strings.Contains(deployText[start:end], "@sha256:") {
+			t.Fatalf("deployment script lacks a digest-pinned %s image", image)
+		}
+	}
 	for _, required := range []string{
-		"certbot/certbot renew --webroot",
+		"$CERTBOT_IMAGE renew --webroot",
 		"--deploy-hook",
 		".telego-renewed",
 		"docker exec telego-nginx nginx -t",
