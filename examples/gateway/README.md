@@ -61,7 +61,15 @@ The setup script fixes the selected layout in `state/`. Use a new state director
 
 ## Traffic flow
 
-The default layout shares public port 443:
+The default separate-port layout sends public WEB traffic directly to Nginx:
+
+```text
+Internet :443 --> Nginx :443 --> Telego WEB :8080 --+--> shared MTProxy core --> Telegram
+                                                 |
+Internet :9443 --> Telego MTProxy :9443 ------------+
+```
+
+The shared-port layout uses public port 443 for both:
 
 ```text
 Internet :443
@@ -73,14 +81,6 @@ Telego MTProxy :9443 (private target of public port 443)
     `-- ordinary TLS --> Nginx :8443 --> Telego WEB :8080
                                               |
                                               `--> shared MTProxy core --> Telegram
-```
-
-The separate-port layout sends public WEB traffic directly to Nginx:
-
-```text
-Internet :443 --> Nginx :443 --> Telego WEB :8080 --+--> shared MTProxy core --> Telegram
-                                                 |
-Internet :9443 --> Telego MTProxy :9443 ------------+
 ```
 
 In both layouts, Telego sends unrecognized MTProxy TLS probes to Nginx on private port 8443.
