@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/panjf2000/gnet/v2"
+	"github.com/scratch-net/telego/internal/testutil/loopback"
 	"github.com/scratch-net/telego/pkg/transport/middleend"
 	"github.com/scratch-net/telego/pkg/webproxy"
 )
@@ -144,15 +145,6 @@ func pressureReadJSON(path string, value any) error {
 		return err
 	}
 	return json.Unmarshal(data, value)
-}
-
-func pressureUnusedAddress() (string, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", err
-	}
-	address := l.Addr().String()
-	return address, l.Close()
 }
 
 func pressureProcessLimits() middleend.FixedBindingLimits {
@@ -313,12 +305,8 @@ func runPressureProcessServer(t *testing.T) (resultErr error) {
 	if err := s.supervisor.Start(t.Context(), s.factory); err != nil {
 		return err
 	}
-	address, err := pressureUnusedAddress()
-	if err != nil {
-		return err
-	}
 	cfg := DefaultConfig()
-	cfg.BindAddr, cfg.NumEventLoop, cfg.Multicore, cfg.ReusePort = address, 2, false, false
+	cfg.NumEventLoop, cfg.Multicore, cfg.ReusePort = 2, false, false
 	cfg.Secrets = []Secret{{Name: "pressure-process", Key: pressureProcessKey, Host: "example.com"}}
 	cfg.TimeSkewTolerance, cfg.MaxWriteBuffer = time.Minute, 4<<20
 	s.handler, err = NewProxyHandlerWithMiddleEnd(&cfg, pressureProcessLogger{}, MiddleEndFrontendConfig{
@@ -330,19 +318,26 @@ func runPressureProcessServer(t *testing.T) (resultErr error) {
 	if err != nil {
 		return err
 	}
-	ready := make(chan struct{})
-	wrapper := &engineCaptureHandler{ProxyHandler: s.handler, engPtr: &s.engine, ready: ready}
 	opts := publicGnetOptions(&cfg)
 	if *pressureProcessSendBuffer != 0 {
 		opts = append(opts, gnet.WithSocketSendBuffer(*pressureProcessSendBuffer))
 	}
-	go func() { s.engineDone <- s.handler.runPublicEngine(wrapper, "tcp://"+address, opts...) }()
-	select {
-	case <-ready:
-	case err := <-s.engineDone:
-		return fmt.Errorf("native engine startup: %w", err)
-	case <-t.Context().Done():
-		return t.Context().Err()
+	address, err := loopback.Start(func(address string) error {
+		cfg.BindAddr = address
+		ready := make(chan struct{})
+		wrapper := &engineCaptureHandler{ProxyHandler: s.handler, engPtr: &s.engine, ready: ready}
+		go func() { s.engineDone <- s.handler.runPublicEngine(wrapper, "tcp://"+address, opts...) }()
+		select {
+		case <-ready:
+			return nil
+		case err := <-s.engineDone:
+			return fmt.Errorf("native engine startup: %w", err)
+		case <-t.Context().Done():
+			return t.Context().Err()
+		}
+	})
+	if err != nil {
+		return err
 	}
 	httpAddress, err := s.startWEB(t.Context(), false)
 	if err != nil {
@@ -512,20 +507,21 @@ func (s *pressureProcessServer) startWEB(ctx context.Context, websocket bool) (s
 	} else {
 		s.httpManager, s.httpCapability = manager, profiles[0].Capability()
 	}
-	address, err := pressureUnusedAddress()
-	if err != nil {
-		return "", err
-	}
-	server, err := webproxy.NewHTTPServer(webproxy.HTTPServerConfig{Bind: address, Hostname: "proxy.example.com", Manager: manager, NumEventLoop: 2})
-	if err != nil {
-		return "", err
-	}
-	if websocket {
-		s.wsServer = server
-	} else {
-		s.httpServer = server
-	}
-	return address, server.Start(ctx)
+	return loopback.Start(func(address string) error {
+		server, err := webproxy.NewHTTPServer(webproxy.HTTPServerConfig{Bind: address, Hostname: "proxy.example.com", Manager: manager, NumEventLoop: 2})
+		if err != nil {
+			return err
+		}
+		if err := server.Start(ctx); err != nil {
+			return err
+		}
+		if websocket {
+			s.wsServer = server
+		} else {
+			s.httpServer = server
+		}
+		return nil
+	})
 }
 
 // Do not retain per-packet formatted logs in a memory measurement process.

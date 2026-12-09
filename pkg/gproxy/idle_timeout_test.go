@@ -12,6 +12,7 @@ import (
 
 	"github.com/panjf2000/gnet/v2"
 
+	"github.com/scratch-net/telego/internal/testutil/loopback"
 	"github.com/scratch-net/telego/pkg/transport/obfuscated2"
 )
 
@@ -300,27 +301,26 @@ func TestAuthenticatedIdleRealGnetRelayActivityRefreshes(t *testing.T) {
 
 func runIdleProxyTestServer(t *testing.T, handler *ProxyHandler) string {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
 	var engine atomic.Pointer[gnet.Engine]
-	ready := make(chan struct{})
-	server := &engineCaptureHandler{ProxyHandler: handler, engPtr: &engine, ready: ready}
-	result := make(chan error, 1)
-	go func() {
-		result <- gnet.Run(server, "tcp://"+address, gnet.WithNumEventLoop(2))
-	}()
-	select {
-	case <-ready:
-	case err := <-result:
+	var result chan error
+	address, err := loopback.Start(func(address string) error {
+		ready := make(chan struct{})
+		server := &engineCaptureHandler{ProxyHandler: handler, engPtr: &engine, ready: ready}
+		result = make(chan error, 1)
+		go func() {
+			result <- gnet.Run(server, "tcp://"+address, gnet.WithNumEventLoop(2))
+		}()
+		select {
+		case <-ready:
+			return nil
+		case err := <-result:
+			return err
+		case <-time.After(5 * time.Second):
+			return errors.New("idle test server did not start")
+		}
+	})
+	if err != nil {
 		t.Fatalf("start idle test server: %v", err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("idle test server did not start")
 	}
 	t.Cleanup(func() {
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -9,8 +9,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/scratch-net/telego/internal/testutil/loopback"
 )
 
 func startHTTPNginxTestProxy(t *testing.T, app *httpTestApplication) (string, string) {
@@ -18,8 +21,20 @@ func startHTTPNginxTestProxy(t *testing.T, app *httpTestApplication) (string, st
 	if os.Getenv("TELEGO_TEST_NGINX_UPLOAD_REJECTION") != "1" {
 		t.Skip("run make test-web-nginx for the isolated Nginx integration gate")
 	}
-	address := unusedTCPAddress(t)
 	directory := t.TempDir()
+	address, err := loopback.Start(func(address string) error {
+		return startHTTPNginxProcess(t, app, directory, address)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return address, directory
+}
+
+// startHTTPNginxProcess runs Nginx on address until the test ends. A bind
+// conflict returns EADDRINUSE, so the caller can retry with another port.
+func startHTTPNginxProcess(t *testing.T, app *httpTestApplication, directory, address string) error {
+	t.Helper()
 	// Bound the test proxy's send buffer so an unread client also stalls its
 	// upstream response. Production Nginx templates retain their own settings.
 	// https://nginx.org/en/docs/http/ngx_http_core_module.html#listen
@@ -54,23 +69,42 @@ http {
 `, directory, directory, directory, directory, directory, directory, directory, directory, address, app.address)
 	path := filepath.Join(directory, "nginx.conf")
 	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
-		t.Fatal(err)
+		return err
 	}
+	var stderr bytes.Buffer
 	command := exec.CommandContext(t.Context(), "nginx", "-c", path, "-g", "daemon off;")
+	command.Stderr = &stderr
 	if err := command.Start(); err != nil {
-		t.Fatal(err)
+		return err
 	}
-	t.Cleanup(func() { _ = command.Process.Kill(); _ = command.Wait() })
-	client := &http.Client{Timeout: 10 * time.Second}
-	eventually(t, 3*time.Second, func() bool {
-		response, err := client.Get("http://" + address + "/ready")
-		if err != nil {
-			return false
+	exited := make(chan error, 1)
+	go func() { exited <- command.Wait() }()
+	client := &http.Client{Timeout: time.Second}
+	// Nginx retries a failed bind for about 2.5 s before it exits.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case err := <-exited:
+			if strings.Contains(stderr.String(), "Address already in use") {
+				return fmt.Errorf("nginx: %s: %w", strings.TrimSpace(stderr.String()), syscall.EADDRINUSE)
+			}
+			return fmt.Errorf("nginx exited: %v: %s", err, strings.TrimSpace(stderr.String()))
+		default:
 		}
-		_ = response.Body.Close()
-		return response.StatusCode == 204
-	})
-	return address, directory
+		if response, err := client.Get("http://" + address + "/ready"); err == nil {
+			_ = response.Body.Close()
+			if response.StatusCode == http.StatusNoContent {
+				t.Cleanup(func() { _ = command.Process.Kill(); <-exited })
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			_ = command.Process.Kill()
+			<-exited
+			return fmt.Errorf("nginx on %s did not become ready: %s", address, strings.TrimSpace(stderr.String()))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func TestHTTPNginxBufferedAdmissionRejection(t *testing.T) {

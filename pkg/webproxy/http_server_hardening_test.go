@@ -274,24 +274,15 @@ func TestHTTPServerUpgradeFallbackClassification(t *testing.T) {
 func TestHTTPServerMatchedBridgeRenderErrorNeverFallsThrough(t *testing.T) {
 	profiles := testProfiles(t)
 	manager := testManager(t, profiles, nil, nil)
-	address := unusedTCPAddress(t)
-	server, err := NewHTTPServer(HTTPServerConfig{
-		Bind:         address,
+	server, address := startHTTPTestServer(t, HTTPServerConfig{
 		Hostname:     "proxy.example.com",
 		Manager:      manager,
 		NumEventLoop: 1,
+	}, func(server *HTTPServer) {
+		server.renderBridge = func(string, string, int, CarrierMode, int, bool) (BridgePage, error) {
+			return BridgePage{}, errors.New("injected render failure")
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	server.renderBridge = func(string, string, int, CarrierMode, int, bool) (BridgePage, error) {
-		return BridgePage{}, errors.New("injected render failure")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := server.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() {
 		stopContext, stopCancel := context.WithTimeout(context.Background(), time.Second)
 		defer stopCancel()

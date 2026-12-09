@@ -15,6 +15,8 @@ import (
 	"time"
 
 	errorx "github.com/panjf2000/gnet/v2/pkg/errors"
+
+	"github.com/scratch-net/telego/internal/testutil/loopback"
 )
 
 func TestHTTPServerRouteSessionEndToEnd(t *testing.T) {
@@ -514,17 +516,20 @@ func TestHTTPServerReportsBindFailure(t *testing.T) {
 	}
 }
 
+// The port is below the ephemeral range, so no other socket takes it between
+// the two servers: a bind error of the second server is a failure to restart.
 func TestHTTPServerCanRestartAfterClosingConnection(t *testing.T) {
 	manager := testManager(t, testProfiles(t), nil, nil)
-	address := unusedTCPAddress(t)
+	config := HTTPServerConfig{
+		Hostname:     "proxy.example.com",
+		Manager:      manager,
+		Multicore:    false,
+		NumEventLoop: 1,
+	}
+	first, address := startHTTPTestServer(t, config, nil)
 	newServer := func() *HTTPServer {
-		server, err := NewHTTPServer(HTTPServerConfig{
-			Bind:         address,
-			Hostname:     "proxy.example.com",
-			Manager:      manager,
-			Multicore:    false,
-			NumEventLoop: 1,
-		})
+		config.Bind = address
+		server, err := NewHTTPServer(config)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -545,8 +550,6 @@ func TestHTTPServerCanRestartAfterClosingConnection(t *testing.T) {
 		}
 	}
 
-	first := newServer()
-	start(first)
 	connection, err := net.Dial("tcp", address)
 	if err != nil {
 		t.Fatal(err)
@@ -597,9 +600,7 @@ func newHTTPTestApplicationWithConfig(
 			mutateManager(config)
 		}
 	}, nil)
-	address := unusedTCPAddress(t)
 	serverConfig := HTTPServerConfig{
-		Bind:         address,
 		Hostname:     "proxy.example.com",
 		Manager:      manager,
 		NumEventLoop: 1,
@@ -607,15 +608,7 @@ func newHTTPTestApplicationWithConfig(
 	if mutateServer != nil {
 		mutateServer(&serverConfig)
 	}
-	server, err := NewHTTPServer(serverConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := server.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
+	server, address := startHTTPTestServer(t, serverConfig, nil)
 	t.Cleanup(func() {
 		stopContext, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer stopCancel()
@@ -679,17 +672,33 @@ func extractBridgeBootstrap(t *testing.T, body []byte) string {
 	return string(body[start : start+end])
 }
 
-func unusedTCPAddress(t *testing.T) string {
+// startHTTPTestServer starts a server for config on a free loopback port and
+// returns it with its address. prepare runs on each new server before Start.
+// The caller stops the server.
+func startHTTPTestServer(t *testing.T, config HTTPServerConfig, prepare func(*HTTPServer)) (*HTTPServer, string) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	var server *HTTPServer
+	address, err := loopback.Start(func(address string) error {
+		config.Bind = address
+		candidate, err := NewHTTPServer(config)
+		if err != nil {
+			return err
+		}
+		if prepare != nil {
+			prepare(candidate)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := candidate.Start(ctx); err != nil {
+			return err
+		}
+		server = candidate
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	address := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return address
+	return server, address
 }
 
 func startHTTPEchoBackend(t *testing.T) string {

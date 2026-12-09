@@ -2,25 +2,19 @@ package gproxy
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/panjf2000/gnet/v2"
+
+	"github.com/scratch-net/telego/internal/testutil/loopback"
 )
 
 func TestHandshakeTimeout_SilentConnection(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve test address: %v", err)
-	}
-	address := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatalf("release test address: %v", err)
-	}
 	cfg := &Config{
-		BindAddr:         address,
 		HandshakeTimeout: 2 * time.Second,
 		Secrets: []Secret{
 			{Name: "test", Key: []byte("0123456789abcdef"), Host: "example.com"},
@@ -31,26 +25,31 @@ func TestHandshakeTimeout_SilentConnection(t *testing.T) {
 	handler := NewProxyHandler(cfg, logger)
 
 	var engPtr atomic.Pointer[gnet.Engine]
-	ready := make(chan struct{})
-	wrapper := &engineCaptureHandler{
-		ProxyHandler: handler,
-		engPtr:       &engPtr,
-		ready:        ready,
-	}
-
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- gnet.Run(wrapper, "tcp://"+address,
-			gnet.WithNumEventLoop(1),
-		)
-	}()
-
-	select {
-	case <-ready:
-	case err := <-errCh:
+	address, err := loopback.Start(func(address string) error {
+		cfg.BindAddr = address
+		ready := make(chan struct{})
+		wrapper := &engineCaptureHandler{
+			ProxyHandler: handler,
+			engPtr:       &engPtr,
+			ready:        ready,
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- gnet.Run(wrapper, "tcp://"+address,
+				gnet.WithNumEventLoop(1),
+			)
+		}()
+		select {
+		case <-ready:
+			return nil
+		case err := <-errCh:
+			return err
+		case <-time.After(5 * time.Second):
+			return errors.New("timeout waiting for server to start")
+		}
+	})
+	if err != nil {
 		t.Fatalf("server failed to start: %v", err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("timeout waiting for server to start")
 	}
 
 	defer func() {

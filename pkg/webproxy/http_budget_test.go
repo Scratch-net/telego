@@ -20,16 +20,7 @@ func TestHTTPOrdinaryFourBatchWindowExactAccounting(t *testing.T) {
 	profiles := testProfiles(t)
 	dialer := newPipeDialer()
 	manager := testManager(t, profiles, nil, dialer.DialContext)
-	address := unusedTCPAddress(t)
-	server, err := NewHTTPServer(HTTPServerConfig{Bind: address, Hostname: "proxy.example.com", Manager: manager, NumEventLoop: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	if err := server.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
+	server, address := startHTTPTestServer(t, HTTPServerConfig{Hostname: "proxy.example.com", Manager: manager, NumEventLoop: 1}, nil)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()

@@ -14,6 +14,7 @@ import (
 
 	"github.com/panjf2000/gnet/v2"
 
+	"github.com/scratch-net/telego/internal/testutil/loopback"
 	"github.com/scratch-net/telego/pkg/gproxy"
 	"github.com/scratch-net/telego/pkg/webproxy"
 )
@@ -176,15 +177,8 @@ func (backend *heldRuntimeBackend) finish() {
 
 func newHeldWebRuntime(t *testing.T) (*webProxyRuntime, *heldRuntimeBackend) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	runtimeConfig := testWebRuntimeConfig(t, address)
+	// The manager does not use the bind address; the server gets its own.
+	runtimeConfig := testWebRuntimeConfig(t, "")
 	managerConfig := webproxy.DefaultManagerConfig(runtimeConfig.Profiles, "")
 	var held atomic.Pointer[heldRuntimeBackend]
 	created := make(chan *heldRuntimeBackend, 1)
@@ -199,12 +193,23 @@ func newHeldWebRuntime(t *testing.T) (*webProxyRuntime, *heldRuntimeBackend) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := webproxy.NewHTTPServer(webproxy.HTTPServerConfig{Bind: address, Hostname: runtimeConfig.Hostname, Manager: manager})
+	var runtime *webProxyRuntime
+	address, err := loopback.Start(func(address string) error {
+		server, err := webproxy.NewHTTPServer(webproxy.HTTPServerConfig{Bind: address, Hostname: runtimeConfig.Hostname, Manager: manager})
+		if err != nil {
+			return err
+		}
+		candidate := &webProxyRuntime{manager: manager, server: server}
+		if err := candidate.Start(t.Context()); err != nil {
+			return err
+		}
+		runtime = candidate
+		return nil
+	})
 	if err != nil {
 		_ = manager.Shutdown(t.Context())
 		t.Fatal(err)
 	}
-	runtime := &webProxyRuntime{manager: manager, server: server}
 	t.Cleanup(func() {
 		if backend := held.Load(); backend != nil {
 			backend.finish()
@@ -215,9 +220,6 @@ func newHeldWebRuntime(t *testing.T) (*webProxyRuntime, *heldRuntimeBackend) {
 			t.Errorf("cleanup WEB runtime: %v", err)
 		}
 	})
-	if err := runtime.Start(t.Context()); err != nil {
-		t.Fatal(err)
-	}
 	bootstrap, err := manager.IssueBootstrap(runtimeConfig.Profiles[0].Capability(), "127.0.0.1")
 	if err != nil {
 		t.Fatal(err)

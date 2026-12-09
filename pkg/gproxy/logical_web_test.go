@@ -15,6 +15,7 @@ import (
 	"github.com/panjf2000/gnet/v2"
 	errorx "github.com/panjf2000/gnet/v2/pkg/errors"
 
+	"github.com/scratch-net/telego/internal/testutil/loopback"
 	"github.com/scratch-net/telego/pkg/transport/middleend"
 	"github.com/scratch-net/telego/pkg/transport/obfuscated2"
 	"github.com/scratch-net/telego/pkg/webproxy"
@@ -64,21 +65,14 @@ func startLogicalWeb(t *testing.T, handler *ProxyHandler) *logicalWebTest {
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	x.address = listener.Addr().String()
-	_ = listener.Close()
-	x.server, err = webproxy.NewHTTPServer(webproxy.HTTPServerConfig{Bind: x.address, Hostname: "proxy.example.com", Manager: x.manager, NumEventLoop: 2})
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		if err := x.manager.Shutdown(ctx); err != nil {
 			t.Errorf("WEB manager cleanup: %v", err)
+		}
+		if x.server == nil {
+			return
 		}
 		if err := x.server.Stop(ctx); err != nil {
 			t.Errorf("WEB engine cleanup: %v", err)
@@ -87,9 +81,20 @@ func startLogicalWeb(t *testing.T, handler *ProxyHandler) *logicalWebTest {
 			t.Errorf("WEB logical cleanup retained resources: %+v", capacity)
 		}
 	})
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	if err := x.server.Start(ctx); err != nil {
+	x.address, err = loopback.Start(func(address string) error {
+		server, err := webproxy.NewHTTPServer(webproxy.HTTPServerConfig{Bind: address, Hostname: "proxy.example.com", Manager: x.manager, NumEventLoop: 2})
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		if err := server.Start(ctx); err != nil {
+			return err
+		}
+		x.server = server
+		return nil
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	bootstrap, err := x.manager.IssueBootstrap(profiles[0].Capability(), "127.0.0.1")

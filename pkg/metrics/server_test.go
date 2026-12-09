@@ -8,6 +8,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/scratch-net/telego/internal/testutil/loopback"
 )
 
 func TestMetricsRejectsInvalidPathsWithoutDiagnostics(t *testing.T) {
@@ -65,14 +67,16 @@ func TestMetricsListenerRefusesMPTCP(t *testing.T) {
 	if _, err := os.Stat("/proc/sys/net/mptcp/enabled"); err != nil {
 		t.Skip("kernel without MPTCP")
 	}
-	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	var server *Server
+	address, err := loopback.Start(func(address string) error {
+		candidate := &Server{httpServer: &http.Server{Addr: address}}
+		if err := candidate.Start(); err != nil {
+			return err
+		}
+		server = candidate
+		return nil
+	})
 	if err != nil {
-		t.Fatal(err)
-	}
-	address := probe.Addr().String()
-	_ = probe.Close()
-	server := &Server{httpServer: &http.Server{Addr: address}}
-	if err := server.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = server.httpServer.Close() })
