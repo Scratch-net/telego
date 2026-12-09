@@ -448,13 +448,18 @@ func TestHTTPServerWebSocketFragmentationControlAndMasking(t *testing.T) {
 	})
 }
 
-func TestHTTPServerWebSocketDenseFragmentFloodCloses1011(t *testing.T) {
+// A fast flood of small continuation frames waits without new socket reads
+// while more than one input quantum is retained, and it is not closed with
+// 1011. Fragments do not refresh liveness, so the message that never
+// completes ends with the liveness timeout.
+func TestHTTPServerWebSocketDenseFragmentFloodExpires(t *testing.T) {
+	const longPoll = 200 * time.Millisecond
 	for name, payload := range map[string][]byte{
 		"zero": nil,
 		"tiny": {1},
 	} {
 		t.Run(name, func(t *testing.T) {
-			application := newHTTPTestApplicationWithConfig(t, 5*time.Second, func(config *ManagerConfig) {
+			application := newHTTPTestApplicationWithConfig(t, longPoll, func(config *ManagerConfig) {
 				config.Carrier = CarrierWebSocket
 			}, nil)
 			created := createTestSession(t, application.manager, application.profiles[0])
@@ -467,12 +472,30 @@ func TestHTTPServerWebSocketDenseFragmentFloodCloses1011(t *testing.T) {
 
 			continuation := maskedClientFrame(t, ws.OpContinuation, false, payload)
 			wire := maskedClientFrame(t, ws.OpBinary, false, []byte("start"))
-			floodBytes := maxWebSocketControlInputBytes + 4*1024
+			floodBytes := 4 * maxWebSocketControlInputBytes
 			for len(wire)+len(continuation) <= floodBytes {
 				wire = append(wire, continuation...)
 			}
 			client.writeRaw(t, wire)
-			expectWebSocketCloseCode(t, client, ws.StatusInternalServerError, 2*time.Second)
+			if err := client.connection.SetReadDeadline(time.Now().Add(20 * longPoll)); err != nil {
+				t.Fatal(err)
+			}
+			for {
+				header, err := ws.ReadHeader(client.reader)
+				if err != nil {
+					if connectionErr, ok := errors.AsType[net.Error](err); ok && connectionErr.Timeout() {
+						t.Fatal("fragment flood did not expire")
+					}
+					return
+				}
+				body := make([]byte, header.Length)
+				if _, err := io.ReadFull(client.reader, body); err != nil {
+					return
+				}
+				if header.OpCode == ws.OpClose {
+					t.Fatalf("fragment flood closed with %x", body)
+				}
+			}
 		})
 	}
 }

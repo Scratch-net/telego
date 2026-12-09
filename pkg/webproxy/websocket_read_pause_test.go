@@ -422,3 +422,41 @@ func TestWebSocketHeldFrameAdmittedBeforeUplinkResultKeepsDecoding(t *testing.T)
 		t.Fatal("progress behind a set pause flag did not wake the owner")
 	}
 }
+
+// TestWebSocketFrameLimitDrainsRetainedInput checks that more than one input
+// quantum behind 16 small fragments stops socket reads until the owner
+// decodes it, instead of closing the WebSocket.
+func TestWebSocketFrameLimitDrainsRetainedInput(t *testing.T) {
+	decoder := testWebSocketDecoder(t, maxWebSocketMessageBytes)
+	start := maskedClientFrame(t, ws.OpBinary, false, []byte("start"))
+	if _, _, emitted, err := decoder.Decode(start); err != nil || emitted {
+		t.Fatalf("fragment start: emitted=%t err=%v", emitted, err)
+	}
+	transport := &webSocketConnection{decoder: decoder}
+	connection := &readPauseWebSocketConn{input: make([]byte, maxWebSocketControlInputBytes+1)}
+	overflow, err := transport.boundUnreadInput(connection,
+		webSocketDecodeWork{limit: webSocketDecodeFrameLimit}, webSocketMessage{}, false, false, false)
+	if err != nil || overflow || len(connection.input) != maxWebSocketControlInputBytes+1 {
+		t.Fatalf("frame limit: overflow=%t bytes=%d err=%v", overflow, len(connection.input), err)
+	}
+	if connection.pauses != 1 || connection.resumes != 1 {
+		t.Fatalf("frame limit: pauses=%d resumes=%d, want a drain before reads", connection.pauses, connection.resumes)
+	}
+}
+
+// TestWebSocketFrameOverOwnedLimitClosesAtOnce checks that a frame that no
+// released budget can admit closes the WebSocket with 1011 instead of waiting.
+func TestWebSocketFrameOverOwnedLimitClosesAtOnce(t *testing.T) {
+	f := newReadPauseFixture(t)
+	f.transport.decoderOwnedLimit = 1024
+	f.connection.input = readPauseTestMessage(t)
+	if action := f.handler.onWebSocketTraffic(f.connection, f.state, f.transport); action != gnet.None {
+		t.Fatalf("traffic action = %v", action)
+	}
+	if f.connection.pauses != 0 || f.transport.phase != webSocketClosing {
+		t.Fatalf("over-limit frame: pauses=%d phase=%v", f.connection.pauses, f.transport.phase)
+	}
+	if len(f.connection.writes) != 1 || !bytes.Equal(f.connection.writes[0], []byte{0x88, 0x02, 0x03, 0xf3}) {
+		t.Fatalf("close frame = %x, want 1011", f.connection.writes)
+	}
+}

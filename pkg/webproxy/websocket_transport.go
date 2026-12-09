@@ -20,9 +20,10 @@ const (
 	// letting gnet accumulate uncharged socket bytes while one uplink runs.
 	maxWebSocketInboundItemsPerSocket = 512
 	// The private gnet server reads and the decoder transforms one 64 KiB
-	// quantum at a time. Retain at most one unread quantum when frame-count,
-	// rather than payload work, exhausts the decoder callback, or after a
-	// control frame is emitted.
+	// quantum at a time. Past one unread quantum when frame-count, rather
+	// than payload work, exhausts the decoder callback, or after a control
+	// frame is emitted, socket reads stop until the owner decodes the
+	// retained input. Without read control, the connection closes.
 	maxWebSocketControlInputBytes = maxWebSocketPayloadBytesPerTraffic
 	webSocketBackpressureTimeout  = 30 * time.Second
 	webSocketBackpressureRetry    = 50 * time.Millisecond
@@ -349,6 +350,7 @@ type webSocketConnection struct {
 	uplinkPending       int
 	livenessExpired     bool
 	readPaused          bool // owner-only: the next frame waits for input budget
+	inputOverLimit      bool // owner-only: a frame exceeds decoderOwnedLimit
 	budgetWaitSince     time.Time
 	budgetRetry         *time.Timer
 	budgetRetryID       uint64
@@ -417,7 +419,12 @@ func newWebSocketConnection(
 }
 
 func (w *webSocketConnection) reserveDecodedPayload(size int) bool {
-	if w == nil || w.session == nil || w.inboundBudget == nil || size > w.decoderOwnedLimit {
+	if w == nil || w.session == nil || w.inboundBudget == nil {
+		return false
+	}
+	if size > w.decoderOwnedLimit {
+		// No released budget can admit this frame.
+		w.inputOverLimit = true
 		return false
 	}
 	if w.fragmentReservation == nil {
@@ -490,6 +497,11 @@ func (w *webSocketConnection) boundUnreadInput(
 	if buffered <= maxWebSocketControlInputBytes {
 		return false, nil
 	}
+	// Small fragments are not a flood by themselves: Chromium splits large
+	// messages and can send fragments of about 100 bytes.
+	if drainBeforeRead(connection) {
+		return false, nil
+	}
 	_, err := connection.Discard(buffered)
 	return true, err
 }
@@ -515,9 +527,13 @@ func (w *webSocketConnection) pauseReadForUplink(connection gnet.Conn) bool {
 // pending uplink, its result retries the frame. Otherwise other lanes, other
 // sessions, or the session's own queues hold the budget and do not wake this
 // connection, so it retries like a blocked uplink: every backpressureRetry,
-// until backpressureTimeout after the first failure. Then, or without read
-// control, it returns false and the caller closes the connection.
+// until backpressureTimeout after the first failure. Then, for a frame that
+// no budget can admit, or without read control, it returns false and the
+// caller closes the connection.
 func (w *webSocketConnection) pauseReadForInput(connection gnet.Conn) bool {
+	if w.inputOverLimit {
+		return false
+	}
 	if w.uplinkPending != 0 {
 		return w.pauseReadForUplink(connection)
 	}
