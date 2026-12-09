@@ -476,6 +476,11 @@ func (w *webSocketConnection) boundUnreadInput(
 	}
 	buffered := connection.InboundBuffered()
 	if emittedControl && buffered >= maxWebSocketControlInputBytes-w.controlInputBytes {
+		// The limits above close control floods. Other input behind one control
+		// frame waits without new socket reads until the owner decodes it.
+		if drainBeforeRead(connection) {
+			return false, nil
+		}
 		_, err := connection.Discard(buffered)
 		return true, err
 	}
@@ -501,6 +506,14 @@ func (w *webSocketConnection) pauseReadForUplink(connection gnet.Conn) bool {
 	}
 	w.readPaused = true
 	return true
+}
+
+// drainBeforeRead stops socket reads until the owner decodes the retained
+// input: gnet's ResumeRead wakes the owner for each retry and enables reads
+// again only after the input is consumed or a callback makes no progress.
+func drainBeforeRead(connection webSocketInboundBuffer) bool {
+	controller, ok := connection.(gnet.ReadController)
+	return ok && controller.PauseRead() == nil && controller.ResumeRead() == nil
 }
 
 func (w *webSocketConnection) resumeRead(connection gnet.Conn) error {
@@ -1020,8 +1033,9 @@ uplinkResults:
 	}
 	if !transport.canDecodeWhileUplinkPending(peeked) {
 		// Deferred control or invalid frames still occupy gnet's input buffer.
-		// Bound that storage while the uplink worker retries backpressure.
-		if buffered <= maxWebSocketControlInputBytes {
+		// Bound that storage while the uplink worker retries backpressure:
+		// past one quantum, stop socket reads until an uplink result.
+		if buffered <= maxWebSocketControlInputBytes || transport.pauseReadForUplink(connection) {
 			return gnet.None
 		}
 		if _, err := connection.Discard(buffered); err != nil {
@@ -1135,7 +1149,7 @@ uplinkResults:
 			}
 		}
 	}
-	if consumed != 0 && connection.InboundBuffered() != 0 && transport.phase == webSocketOpen && !transport.readPaused {
+	if consumed != 0 && connection.InboundBuffered() != 0 && transport.phase == webSocketOpen {
 		buffered := connection.InboundBuffered()
 		peeked, peekErr := connection.Peek(min(buffered, maxWebSocketPayloadBytesPerTraffic))
 		if peekErr != nil {

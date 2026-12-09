@@ -39,10 +39,17 @@ func (c *readPauseWebSocketConn) ResumeRead() error {
 	return nil
 }
 
-// TestWebSocketFullInputBudgetPausesReadsForPendingUplink checks that a
-// client burst larger than the socket input budget waits for the pending
-// uplink instead of closing the WebSocket with 1011.
-func TestWebSocketFullInputBudgetPausesReadsForPendingUplink(t *testing.T) {
+// readPauseFixture drives the owner callback directly. The uplink worker does
+// not run, so every decoded message stays pending until finishUplink.
+type readPauseFixture struct {
+	transport  *webSocketConnection
+	connection *readPauseWebSocketConn
+	state      *httpConnectionState
+	handler    *httpEventHandler
+}
+
+func newReadPauseFixture(t *testing.T) *readPauseFixture {
+	t.Helper()
 	profiles := testProfiles(t)
 	manager := testManager(t, profiles, func(config *ManagerConfig) {
 		config.Carrier = CarrierWebSocket
@@ -53,72 +60,221 @@ func TestWebSocketFullInputBudgetPausesReadsForPendingUplink(t *testing.T) {
 		t.Fatal(err)
 	}
 	transport.phase = webSocketOpen
-	connection := &readPauseWebSocketConn{
-		owner: &budgetTestOwner{queue: make(chan gnet.Runnable, 8)},
+	f := &readPauseFixture{
+		transport: transport,
+		connection: &readPauseWebSocketConn{
+			owner: &budgetTestOwner{queue: make(chan gnet.Runnable, 8)},
+		},
+		state:   &httpConnectionState{},
+		handler: &httpEventHandler{server: &HTTPServer{config: HTTPServerConfig{WriteTimeout: time.Hour}}},
 	}
-	state := &httpConnectionState{}
-	handler := &httpEventHandler{server: &HTTPServer{config: HTTPServerConfig{WriteTimeout: time.Hour}}}
-	t.Cleanup(func() { state.close(); transport.close() })
+	t.Cleanup(func() { f.state.close(); transport.close() })
+	return f
+}
 
-	// The uplink worker does not run, so every decoded message stays pending.
+// traffic runs one owner callback and requires the WebSocket to stay open.
+func (f *readPauseFixture) traffic(t *testing.T) {
+	t.Helper()
+	if action := f.handler.onWebSocketTraffic(f.connection, f.state, f.transport); action != gnet.None {
+		t.Fatalf("traffic action = %v", action)
+	}
+	if f.transport.phase != webSocketOpen || len(f.transport.outbound) != 0 {
+		t.Fatal("retained input closed the WebSocket")
+	}
+}
+
+func (f *readPauseFixture) trafficUntil(t *testing.T, done func() bool) {
+	t.Helper()
+	for range 1024 {
+		f.traffic(t)
+		if done() {
+			return
+		}
+	}
+	t.Fatal("condition not reached")
+}
+
+// finishUplink acts as the uplink worker for the oldest queued message.
+func (f *readPauseFixture) finishUplink() {
+	finished := <-f.transport.inbound
+	finished.reservation.Release()
+	f.transport.uplinkResults <- webSocketUplinkResult{}
+}
+
+// readPauseTestMessage is one 128 KiB uplink message of four DATA frames, as
+// in the echo transfer.
+func readPauseTestMessage(t *testing.T) []byte {
+	t.Helper()
 	var frames []Frame
 	for stream := uint32(1); stream <= 4; stream++ {
 		frames = append(frames, Frame{Type: FrameData, StreamID: stream, Payload: make([]byte, 32*1024)})
 	}
-	message := maskedClientFrame(t, ws.OpBinary, true, testFrameBatch(t, frames...))
-	for range 64 {
-		connection.input = append(connection.input, message...)
-	}
-	traffic := func() {
-		t.Helper()
-		if action := handler.onWebSocketTraffic(connection, state, transport); action != gnet.None {
-			t.Fatalf("traffic action = %v", action)
-		}
-		if transport.phase != webSocketOpen || len(transport.outbound) != 0 {
-			t.Fatal("full input budget closed the WebSocket")
-		}
-	}
-	decodeUntilPaused := func() {
-		t.Helper()
-		for range 1024 {
-			traffic()
-			if connection.paused {
-				return
-			}
-		}
-		t.Fatal("full input budget did not pause reads")
-	}
+	return maskedClientFrame(t, ws.OpBinary, true, testFrameBatch(t, frames...))
+}
 
-	decodeUntilPaused()
-	queued := len(transport.inbound)
-	if queued == 0 || queued == 64 || transport.uplinkPending != queued {
-		t.Fatalf("queued %d messages, %d pending uplinks", queued, transport.uplinkPending)
+// TestWebSocketFullInputBudgetPausesReadsForPendingUplink checks that a
+// client burst larger than the socket input budget waits for the pending
+// uplink instead of closing the WebSocket with 1011.
+func TestWebSocketFullInputBudgetPausesReadsForPendingUplink(t *testing.T) {
+	f := newReadPauseFixture(t)
+	message := readPauseTestMessage(t)
+	for range 64 {
+		f.connection.input = append(f.connection.input, message...)
 	}
-	if want := (64 - queued) * len(message); len(connection.input) != want {
-		t.Fatalf("held %d input bytes, want %d", len(connection.input), want)
+	paused := func() bool { return f.connection.paused }
+
+	f.trafficUntil(t, paused)
+	queued := len(f.transport.inbound)
+	if queued == 0 || queued == 64 || f.transport.uplinkPending != queued {
+		t.Fatalf("queued %d messages, %d pending uplinks", queued, f.transport.uplinkPending)
+	}
+	if want := (64 - queued) * len(message); len(f.connection.input) != want {
+		t.Fatalf("held %d input bytes, want %d", len(f.connection.input), want)
 	}
 
 	// Another wake without an uplink result keeps the frame and the pause.
-	traffic()
-	if !connection.paused || connection.resumes != 0 || len(transport.inbound) != queued {
+	f.traffic(t)
+	if !f.connection.paused || f.connection.resumes != 0 || len(f.transport.inbound) != queued {
 		t.Fatal("wake without an uplink result admitted the held frame")
 	}
 
 	// A finished uplink releases its input, resumes reads, and admits one
 	// more message before the budget is full again.
-	finished := <-transport.inbound
-	finished.reservation.Release()
-	transport.uplinkResults <- webSocketUplinkResult{}
-	traffic()
-	if connection.resumes != 1 {
-		t.Fatalf("uplink result resumed reads %d times", connection.resumes)
+	f.finishUplink()
+	f.traffic(t)
+	if f.connection.resumes != 1 {
+		t.Fatalf("uplink result resumed reads %d times", f.connection.resumes)
 	}
-	decodeUntilPaused()
-	if len(transport.inbound) != queued || transport.uplinkPending != queued {
+	f.trafficUntil(t, paused)
+	if len(f.transport.inbound) != queued || f.transport.uplinkPending != queued {
 		t.Fatalf("after one uplink: queued %d messages, %d pending uplinks, want %d",
-			len(transport.inbound), transport.uplinkPending, queued)
+			len(f.transport.inbound), f.transport.uplinkPending, queued)
 	}
-	if want := (64 - queued - 1) * len(message); len(connection.input) != want {
-		t.Fatalf("held %d input bytes, want %d", len(connection.input), want)
+	if want := (64 - queued - 1) * len(message); len(f.connection.input) != want {
+		t.Fatalf("held %d input bytes, want %d", len(f.connection.input), want)
+	}
+}
+
+// TestWebSocketPongBehindPendingUplinkPausesReads checks that a pong in an
+// upload stream neither closes the WebSocket while it waits for a pending
+// uplink nor after it is decoded with a large input suffix behind it.
+func TestWebSocketPongBehindPendingUplinkPausesReads(t *testing.T) {
+	f := newReadPauseFixture(t)
+	message := readPauseTestMessage(t)
+	pong := maskedClientFrame(t, ws.OpPong, true, nil)
+	f.connection.input = append(append(append(f.connection.input, message...), pong...), message...)
+
+	f.trafficUntil(t, func() bool { return f.transport.uplinkPending == 1 })
+	// The pong waits for the pending uplink. More than one input quantum is
+	// retained behind it, so socket reads stop instead of a 1011 close.
+	f.traffic(t)
+	if !f.connection.paused || f.connection.pauses != 1 {
+		t.Fatalf("deferred pong: paused=%t pauses=%d", f.connection.paused, f.connection.pauses)
+	}
+	if want := len(pong) + len(message); len(f.connection.input) != want {
+		t.Fatalf("held %d input bytes, want %d", len(f.connection.input), want)
+	}
+
+	// The uplink result resumes reads. The pong is decoded, and the message
+	// behind it drains without new socket reads.
+	f.finishUplink()
+	f.traffic(t)
+	if f.connection.resumes != 2 || f.connection.pauses != 2 || f.connection.paused {
+		t.Fatalf("after pong: pauses=%d resumes=%d paused=%t",
+			f.connection.pauses, f.connection.resumes, f.connection.paused)
+	}
+	if want := len(message); len(f.connection.input) != want {
+		t.Fatalf("pong left %d input bytes, want %d", len(f.connection.input), want)
+	}
+	f.trafficUntil(t, func() bool { return len(f.transport.inbound) == 1 })
+	if len(f.connection.input) != 0 || f.transport.uplinkPending != 1 {
+		t.Fatalf("second message: %d input bytes left, %d pending uplinks",
+			len(f.connection.input), f.transport.uplinkPending)
+	}
+}
+
+// TestHTTPServerWebSocketHeldUplinkBurstWithPong sends more than the socket
+// input budget through real gnet, with a pong in the middle, while the session
+// holds the uplink. Socket reads pause instead of closing the WebSocket, and
+// every byte is echoed after the uplink is released.
+func TestHTTPServerWebSocketHeldUplinkBurstWithPong(t *testing.T) {
+	const streams, perStream, chunk = 4, 2 << 20, 32 * 1024
+	app := newHTTPTestApplicationWithConfig(t, time.Second, func(config *ManagerConfig) {
+		config.Carrier = CarrierWebSocket
+	}, nil)
+	created := createTestSession(t, app.manager, app.profiles[0])
+	setUplinkHeld := func(held bool) {
+		created.Session.mu.Lock()
+		defer created.Session.mu.Unlock()
+		// A closed session has no lane; the read below reports the close.
+		if lane := created.Session.carrierLanes[0]; lane != nil {
+			lane.upActive = held
+		}
+	}
+	setUplinkHeld(true)
+	client, response := dialWebSocketTest(t, app.address, webSocketProtocolPrefix+created.Token, "", nil)
+	if response.StatusCode != 101 {
+		t.Fatalf("upgrade = %d", response.StatusCode)
+	}
+	defer client.close()
+
+	pattern := func(stream, offset int) byte { return byte(stream*31 + offset%251) }
+	var opens []Frame
+	for stream := 1; stream <= streams; stream++ {
+		opens = append(opens, Frame{Type: FrameOpen, StreamID: uint32(stream)})
+	}
+	client.write(t, ws.OpBinary, true, testFrameBatch(t, opens...))
+	writeErr := make(chan error, 1)
+	go func() {
+		for offset := 0; offset < perStream; offset += chunk {
+			if offset == perStream/2 {
+				if err := client.writeFrame(ws.MaskFrame(ws.NewFrame(ws.OpPong, true, nil))); err != nil {
+					writeErr <- err
+					return
+				}
+			}
+			var batch []byte
+			for stream := 1; stream <= streams; stream++ {
+				payload := make([]byte, chunk)
+				for index := range payload {
+					payload[index] = pattern(stream, offset+index)
+				}
+				batch, _ = AppendFrame(batch, Frame{Type: FrameData, StreamID: uint32(stream), Payload: payload})
+			}
+			if err := client.writeFrame(ws.MaskFrame(ws.NewFrame(ws.OpBinary, true, batch))); err != nil {
+				writeErr <- err
+				return
+			}
+		}
+		writeErr <- nil
+	}()
+
+	// The held uplink keeps every decoded message pending, so the burst fills
+	// the input budget and the pong waits behind pending uplinks.
+	time.Sleep(300 * time.Millisecond)
+	setUplinkHeld(false)
+
+	received := make([]int, streams+1)
+	for remaining := streams * perStream; remaining > 0; {
+		frames, err := readWebSocketBatchResult(t, client, 10*time.Second)
+		if err != nil {
+			t.Fatalf("read downlink with %d bytes left: %v", remaining, err)
+		}
+		for _, frame := range frames {
+			if frame.Type != FrameData {
+				continue
+			}
+			stream := int(frame.StreamID)
+			for index, value := range frame.Payload {
+				if value != pattern(stream, received[stream]+index) {
+					t.Fatalf("stream %d byte %d changed", stream, received[stream]+index)
+				}
+			}
+			received[stream] += len(frame.Payload)
+			remaining -= len(frame.Payload)
+		}
+	}
+	if err := <-writeErr; err != nil {
+		t.Fatal(err)
 	}
 }
