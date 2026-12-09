@@ -15,9 +15,9 @@ func TestBridgeBoundedIO(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
 		if os.Getenv("CI") != "" {
-			t.Fatal("Node.js 24 is required for bridge tests in CI")
+			t.Fatal("Node.js 26 is required for bridge tests in CI")
 		}
-		t.Skip("install Node.js 24 to run the bridge JavaScript tests")
+		t.Skip("install Node.js 26 to run the bridge JavaScript tests")
 	}
 	dir := t.TempDir()
 	token, _, err := newToken()
