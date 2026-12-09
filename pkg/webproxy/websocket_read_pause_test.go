@@ -54,6 +54,9 @@ func newReadPauseFixture(t *testing.T) *readPauseFixture {
 	profiles := testProfiles(t)
 	manager := testManager(t, profiles, func(config *ManagerConfig) {
 		config.Carrier = CarrierWebSocket
+		// Liveness timers queue owner tasks that this fixture never runs.
+		// Keep them from firing during the test.
+		config.Timeouts.LongPoll = time.Hour
 	}, nil)
 	session := createTestSession(t, manager, profiles[0]).Session
 	transport, err := newWebSocketConnection(session, nil, nil)
@@ -194,21 +197,40 @@ func TestWebSocketPongBehindPendingUplinkPausesReads(t *testing.T) {
 	}
 }
 
-// TestHTTPServerWebSocketHeldUplinkBurstWithPong sends more than the socket
-// input budget through real gnet, with a pong in the middle, while the session
-// holds the uplink. Socket reads pause instead of closing the WebSocket, and
-// every byte is echoed after the uplink is released.
-func TestHTTPServerWebSocketHeldUplinkBurstWithPong(t *testing.T) {
+// TestHTTPServerWebSocketHeldUplinkBurst sends 8 MiB through real gnet while
+// the session holds the uplink, so every decoded message stays pending. The
+// socket input budget admits 46 messages of 128 KiB. A pong after 32 messages
+// waits for the pending uplinks with more than 64 KiB behind it. In both cases
+// decoding stops without a close, and every byte is echoed after the uplink is
+// released.
+func TestHTTPServerWebSocketHeldUplinkBurst(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		pongAfter  int
+		wantQueued int
+	}{
+		{name: "full budget", pongAfter: -1, wantQueued: 46},
+		{name: "pong", pongAfter: 32, wantQueued: 32},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runHeldUplinkBurst(t, test.pongAfter, test.wantQueued)
+		})
+	}
+}
+
+func runHeldUplinkBurst(t *testing.T, pongAfter, wantQueued int) {
+	t.Helper()
 	const streams, perStream, chunk = 4, 2 << 20, 32 * 1024
 	app := newHTTPTestApplicationWithConfig(t, time.Second, func(config *ManagerConfig) {
 		config.Carrier = CarrierWebSocket
 	}, nil)
 	created := createTestSession(t, app.manager, app.profiles[0])
+	session := created.Session
 	setUplinkHeld := func(held bool) {
-		created.Session.mu.Lock()
-		defer created.Session.mu.Unlock()
-		// A closed session has no lane; the read below reports the close.
-		if lane := created.Session.carrierLanes[0]; lane != nil {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		// A closed session has no lane; the reads below report the close.
+		if lane := session.carrierLanes[0]; lane != nil {
 			lane.upActive = held
 		}
 	}
@@ -227,8 +249,8 @@ func TestHTTPServerWebSocketHeldUplinkBurstWithPong(t *testing.T) {
 	client.write(t, ws.OpBinary, true, testFrameBatch(t, opens...))
 	writeErr := make(chan error, 1)
 	go func() {
-		for offset := 0; offset < perStream; offset += chunk {
-			if offset == perStream/2 {
+		for message, offset := 0, 0; offset < perStream; message, offset = message+1, offset+chunk {
+			if message == pongAfter {
 				if err := client.writeFrame(ws.MaskFrame(ws.NewFrame(ws.OpPong, true, nil))); err != nil {
 					writeErr <- err
 					return
@@ -250,9 +272,23 @@ func TestHTTPServerWebSocketHeldUplinkBurstWithPong(t *testing.T) {
 		writeErr <- nil
 	}()
 
-	// The held uplink keeps every decoded message pending, so the burst fills
-	// the input budget and the pong waits behind pending uplinks.
-	time.Sleep(300 * time.Millisecond)
+	// Each queued data message owns one reservation item plus one per DATA
+	// frame; the held OPEN batch owns one item.
+	wantItems := 1 + wantQueued*(1+streams)
+	ownedItems := func() (int, bool) {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		return session.carrierOwnedItems, session.closed
+	}
+	eventually(t, 5*time.Second, func() bool {
+		items, closed := ownedItems()
+		return items == wantItems || closed
+	})
+	// The writer stays ahead, so further decoding or a close would show now.
+	time.Sleep(100 * time.Millisecond)
+	if items, closed := ownedItems(); items != wantItems || closed {
+		t.Fatalf("held uplink: %d owned items, closed=%t; want %d items and an open session", items, closed, wantItems)
+	}
 	setUplinkHeld(false)
 
 	received := make([]int, streams+1)
@@ -362,4 +398,27 @@ func TestHTTPServerWebSocketSessionCloseWhileReadPaused(t *testing.T) {
 	expectWebSocketClosed(t, client, 2*time.Second)
 	client.close()
 	<-written
+}
+
+// TestWebSocketHeldFrameAdmittedBeforeUplinkResultKeepsDecoding checks that a
+// held frame that fits after another owner released budget, before an uplink
+// result cleared the pause flag, still wakes the owner for the rest of the
+// input.
+func TestWebSocketHeldFrameAdmittedBeforeUplinkResultKeepsDecoding(t *testing.T) {
+	f := newReadPauseFixture(t)
+	message := readPauseTestMessage(t)
+	for range 64 {
+		f.connection.input = append(f.connection.input, message...)
+	}
+	f.trafficUntil(t, func() bool { return f.connection.paused })
+	released := <-f.transport.inbound
+	released.reservation.Release()
+	held, wakes := len(f.connection.input), f.connection.wakes.Load()
+	f.traffic(t)
+	if len(f.connection.input) >= held {
+		t.Fatal("released budget did not admit the held frame")
+	}
+	if f.connection.wakes.Load() == wakes {
+		t.Fatal("progress behind a set pause flag did not wake the owner")
+	}
 }
