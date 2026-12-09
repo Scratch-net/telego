@@ -23,6 +23,10 @@ import (
 type webSocketTestClient struct {
 	connection net.Conn
 	reader     *bufio.Reader
+	// writeMu keeps whole frames together when a reader answers pings while
+	// another goroutine writes. ws.WriteFrame writes the header and payload
+	// separately.
+	writeMu sync.Mutex
 }
 
 func TestHTTPServerWebSocketMultiplexEndToEnd(t *testing.T) {
@@ -1724,10 +1728,15 @@ func dialRawWebSocketTest(
 
 func (c *webSocketTestClient) write(t *testing.T, opcode ws.OpCode, final bool, payload []byte) {
 	t.Helper()
-	frame := ws.MaskFrame(ws.NewFrame(opcode, final, payload))
-	if err := ws.WriteFrame(c.connection, frame); err != nil {
+	if err := c.writeFrame(ws.MaskFrame(ws.NewFrame(opcode, final, payload))); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func (c *webSocketTestClient) writeFrame(frame ws.Frame) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return ws.WriteFrame(c.connection, frame)
 }
 
 func (c *webSocketTestClient) writeRaw(t *testing.T, payload []byte) {

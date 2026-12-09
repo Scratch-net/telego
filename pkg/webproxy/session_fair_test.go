@@ -263,7 +263,7 @@ func runWebSocketEchoTransfer(t *testing.T, fair bool, streams, perStream int) (
 				batch, _ = AppendFrame(batch, Frame{Type: FrameData, StreamID: replyStream, Payload: []byte("ping")})
 				replySent <- time.Now()
 			}
-			if err := ws.WriteFrame(client.connection, ws.MaskFrame(ws.NewFrame(ws.OpBinary, true, batch))); err != nil {
+			if err := client.writeFrame(ws.MaskFrame(ws.NewFrame(ws.OpBinary, true, batch))); err != nil {
 				writeErr <- err
 				return
 			}
