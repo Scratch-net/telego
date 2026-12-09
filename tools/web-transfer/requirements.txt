@@ -13,7 +13,6 @@ propcache==0.5.4
 pyaes==1.6.1
 pyasn1==0.6.5
 pycparser==3.12
-pyee==16.1.0
 python-socks==3.2.2
 rsa==4.9.1
 Telethon==1.46.0
