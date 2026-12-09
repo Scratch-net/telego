@@ -238,7 +238,9 @@ func (d *webSocketDecoder) prepareFrame(header ws.Header) error {
 	if chunks != 0 && d.firstPayload == nil {
 		nodes--
 	}
-	owned := d.messageOwned + length + nodes*webSocketFragmentBytes
+	// Each data frame costs at least one fragment record, so frames without
+	// payload also count against the decoder-owned limit.
+	owned := d.messageOwned + length + max(nodes, 1)*webSocketFragmentBytes
 	if !d.reservePayload(owned) {
 		return errWebSocketResource
 	}

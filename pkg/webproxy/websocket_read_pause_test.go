@@ -2,6 +2,10 @@ package webproxy
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
 	"testing"
 	"time"
 
@@ -142,14 +146,15 @@ func TestWebSocketFullInputBudgetPausesReadsForPendingUplink(t *testing.T) {
 		t.Fatal("wake without an uplink result admitted the held frame")
 	}
 
-	// A finished uplink releases its input, resumes reads, and admits one
-	// more message before the budget is full again.
+	// A finished uplink releases its input and admits one more message before
+	// the budget is full again. Retained input remains, so socket reads stay
+	// paused throughout.
 	f.finishUplink()
-	f.traffic(t)
-	if f.connection.resumes != 1 {
-		t.Fatalf("uplink result resumed reads %d times", f.connection.resumes)
+	pauses := f.connection.pauses
+	f.trafficUntil(t, func() bool { return f.connection.pauses > pauses })
+	if f.connection.resumes != 0 || !f.connection.paused {
+		t.Fatalf("socket reads resumed with retained input: resumes=%d", f.connection.resumes)
 	}
-	f.trafficUntil(t, paused)
 	if len(f.transport.inbound) != queued || f.transport.uplinkPending != queued {
 		t.Fatalf("after one uplink: queued %d messages, %d pending uplinks, want %d",
 			len(f.transport.inbound), f.transport.uplinkPending, queued)
@@ -179,11 +184,12 @@ func TestWebSocketPongBehindPendingUplinkPausesReads(t *testing.T) {
 		t.Fatalf("held %d input bytes, want %d", len(f.connection.input), want)
 	}
 
-	// The uplink result resumes reads. The pong is decoded, and the message
-	// behind it drains without new socket reads.
+	// The uplink result lets the pong decode. More than one quantum is
+	// retained behind it, so socket reads stay paused while the message
+	// behind it decodes, and resume once the input is consumed.
 	f.finishUplink()
 	f.traffic(t)
-	if f.connection.resumes != 2 || f.connection.pauses != 2 || f.connection.paused {
+	if f.connection.resumes != 0 || f.connection.pauses != 2 || !f.connection.paused {
 		t.Fatalf("after pong: pauses=%d resumes=%d paused=%t",
 			f.connection.pauses, f.connection.resumes, f.connection.paused)
 	}
@@ -194,6 +200,9 @@ func TestWebSocketPongBehindPendingUplinkPausesReads(t *testing.T) {
 	if len(f.connection.input) != 0 || f.transport.uplinkPending != 1 {
 		t.Fatalf("second message: %d input bytes left, %d pending uplinks",
 			len(f.connection.input), f.transport.uplinkPending)
+	}
+	if f.connection.resumes != 1 || f.connection.paused {
+		t.Fatalf("consumed input: resumes=%d paused=%t", f.connection.resumes, f.connection.paused)
 	}
 }
 
@@ -363,23 +372,26 @@ func TestWebSocketFullInputBudgetRetriesContinuationFrame(t *testing.T) {
 }
 
 // TestHTTPServerWebSocketSessionCloseWhileReadPaused checks that a WebSocket
-// whose socket reads are paused still closes when its session closes.
+// whose socket reads are paused with held input closes with 1000 when its
+// session closes.
 func TestHTTPServerWebSocketSessionCloseWhileReadPaused(t *testing.T) {
 	app := newHTTPTestApplicationWithConfig(t, time.Second, func(config *ManagerConfig) {
 		config.Carrier = CarrierWebSocket
 	}, nil)
 	created := createTestSession(t, app.manager, app.profiles[0])
-	created.Session.mu.Lock()
-	created.Session.carrierLanes[0].upActive = true
-	created.Session.mu.Unlock()
+	session := created.Session
+	session.mu.Lock()
+	session.carrierLanes[0].upActive = true
+	session.mu.Unlock()
 	client, response := dialWebSocketTest(t, app.address, webSocketProtocolPrefix+created.Token, "", nil)
 	if response.StatusCode != 101 {
 		t.Fatalf("upgrade = %d", response.StatusCode)
 	}
 	defer client.close()
 
+	const streams = 4
 	var frames []Frame
-	for stream := uint32(1); stream <= 4; stream++ {
+	for stream := uint32(1); stream <= streams; stream++ {
 		frames = append(frames, Frame{Type: FrameData, StreamID: stream, Payload: make([]byte, 32*1024)})
 	}
 	frame := ws.MaskFrame(ws.NewFrame(ws.OpBinary, true, testFrameBatch(t, frames...)))
@@ -393,9 +405,47 @@ func TestHTTPServerWebSocketSessionCloseWhileReadPaused(t *testing.T) {
 			}
 		}
 	}()
-	time.Sleep(300 * time.Millisecond)
-	created.Session.Close()
-	expectWebSocketClosed(t, client, 2*time.Second)
+	// The input budget holds 46 messages; each owns one item per DATA frame
+	// plus one.
+	const wantItems = 46 * (1 + streams)
+	ownedItems := func() (int, bool) {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		return session.carrierOwnedItems, session.closed
+	}
+	eventually(t, 5*time.Second, func() bool {
+		items, closed := ownedItems()
+		return items == wantItems || closed
+	})
+	if items, closed := ownedItems(); items != wantItems || closed {
+		t.Fatalf("before session close: %d owned items, closed=%t", items, closed)
+	}
+	session.Close()
+	// The client still writes, so the server can close with unread input and
+	// a TCP reset can hide the close frame. A close frame must carry 1000.
+	if err := client.connection.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		header, err := ws.ReadHeader(client.reader)
+		if err != nil {
+			if connectionErr, ok := errors.AsType[net.Error](err); ok && connectionErr.Timeout() {
+				t.Fatal("WebSocket stayed open after the session closed")
+			}
+			break
+		}
+		body := make([]byte, header.Length)
+		if _, err := io.ReadFull(client.reader, body); err != nil {
+			break
+		}
+		if header.OpCode == ws.OpClose {
+			ws.Cipher(body, header.Mask, 0)
+			if len(body) < 2 || ws.StatusCode(binary.BigEndian.Uint16(body)) != ws.StatusNormalClosure {
+				t.Fatalf("session close sent close frame %x, want 1000", body)
+			}
+			break
+		}
+	}
 	client.close()
 	<-written
 }
@@ -439,8 +489,8 @@ func TestWebSocketFrameLimitDrainsRetainedInput(t *testing.T) {
 	if err != nil || overflow || len(connection.input) != maxWebSocketControlInputBytes+1 {
 		t.Fatalf("frame limit: overflow=%t bytes=%d err=%v", overflow, len(connection.input), err)
 	}
-	if connection.pauses != 1 || connection.resumes != 1 {
-		t.Fatalf("frame limit: pauses=%d resumes=%d, want a drain before reads", connection.pauses, connection.resumes)
+	if connection.pauses != 1 || connection.resumes != 0 || !transport.readPaused {
+		t.Fatalf("frame limit: pauses=%d resumes=%d, want paused reads", connection.pauses, connection.resumes)
 	}
 }
 
@@ -459,4 +509,256 @@ func TestWebSocketFrameOverOwnedLimitClosesAtOnce(t *testing.T) {
 	if len(f.connection.writes) != 1 || !bytes.Equal(f.connection.writes[0], []byte{0x88, 0x02, 0x03, 0xf3}) {
 		t.Fatalf("close frame = %x, want 1011", f.connection.writes)
 	}
+}
+
+// fillUplinkBudget reserves the session uplink budget, as other lanes or the
+// session's queues can, and returns the release.
+func fillUplinkBudget(t *testing.T, session *Session) func() {
+	t.Helper()
+	costLimit, _ := session.uplinkPendingLimits()
+	fill := costLimit - queueItemCost
+	session.mu.Lock()
+	reserved := session.reservePendingLocked(fill, 0, pendingUplink)
+	session.mu.Unlock()
+	if !reserved {
+		t.Fatal("failed to exhaust session uplink budget")
+	}
+	return func() {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if !session.closed {
+			session.releasePendingLocked(fill, 0)
+		}
+	}
+}
+
+// TestWebSocketBudgetWaitResumesReadsAfterAnyAdmission checks that a held
+// frame admitted by any owner callback, not only the retry timer, lets socket
+// reads continue once the decoder needs more input.
+func TestWebSocketBudgetWaitResumesReadsAfterAnyAdmission(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		input func(t *testing.T) []byte
+	}{
+		{name: "partial frame", input: func(t *testing.T) []byte {
+			payload := testFrameBatch(t, Frame{Type: FrameData, StreamID: 1, Payload: make([]byte, 100*1024)})
+			// gnet has read only the first 16 KiB of the frame.
+			return maskedClientFrame(t, ws.OpBinary, true, payload)[:16*1024]
+		}},
+		{name: "fragment", input: func(t *testing.T) []byte {
+			return maskedClientFrame(t, ws.OpBinary, false, make([]byte, 1024))
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newReadPauseFixture(t)
+			f.transport.backpressureRetry = time.Hour
+			release := fillUplinkBudget(t, f.transport.session)
+			f.connection.input = test.input(t)
+			f.traffic(t)
+			if !f.connection.paused || f.transport.budgetWaitSince.IsZero() {
+				t.Fatalf("no budget wait: paused=%t", f.connection.paused)
+			}
+			release()
+			// A downlink, heartbeat, or write-completion wake.
+			f.traffic(t)
+			if len(f.connection.input) != 0 || f.connection.paused || !f.transport.budgetWaitSince.IsZero() {
+				t.Fatalf("after admission: %d input bytes, paused=%t, waiting=%t",
+					len(f.connection.input), f.connection.paused, !f.transport.budgetWaitSince.IsZero())
+			}
+		})
+	}
+}
+
+// TestWebSocketBudgetWaitProgressRestartsDeadline checks that a budget that
+// admits one fragment at a time does not reach the backpressure timeout.
+func TestWebSocketBudgetWaitProgressRestartsDeadline(t *testing.T) {
+	f := newReadPauseFixture(t)
+	f.transport.backpressureTimeout = 150 * time.Millisecond
+	f.transport.backpressureRetry = time.Hour
+	session := f.transport.session
+	costLimit, _ := session.uplinkPendingLimits()
+	fill := costLimit - queueItemCost
+	session.mu.Lock()
+	if !session.reservePendingLocked(fill, 0, pendingUplink) {
+		session.mu.Unlock()
+		t.Fatal("failed to exhaust session uplink budget")
+	}
+	session.mu.Unlock()
+	released := 0
+	defer func() {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if !session.closed {
+			session.releasePendingLocked(fill-released, 0)
+		}
+	}()
+	f.connection.input = maskedClientFrame(t, ws.OpBinary, false, make([]byte, 512))
+	for range 60 {
+		f.connection.input = append(f.connection.input, maskedClientFrame(t, ws.OpContinuation, false, make([]byte, 512))...)
+	}
+	f.traffic(t)
+	if f.transport.budgetWaitSince.IsZero() {
+		t.Fatal("no budget wait")
+	}
+	started := time.Now()
+	for time.Since(started) < 400*time.Millisecond {
+		const chunk = 28 * 1024
+		session.mu.Lock()
+		session.releasePendingLocked(chunk, 0)
+		session.mu.Unlock()
+		released += chunk
+		before := len(f.connection.input)
+		f.traffic(t)
+		if len(f.connection.input) >= before {
+			t.Fatal("released budget admitted no fragment")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestHTTPServerWebSocketHeartbeatAdmitsHeldFrame holds a 128 KiB message for
+// budget through real gnet. The first owner callback after the release is the
+// heartbeat, not the retry timer, and the message must still be echoed.
+func TestHTTPServerWebSocketHeartbeatAdmitsHeldFrame(t *testing.T) {
+	const streams, chunk = 4, 32 * 1024
+	app := newHTTPTestApplicationWithConfig(t, 300*time.Millisecond, func(config *ManagerConfig) {
+		config.Carrier = CarrierWebSocket
+	}, func(config *HTTPServerConfig) {
+		config.webSocketBackpressureTimeout = 20 * time.Second
+		config.webSocketBackpressureRetry = 5 * time.Second
+	})
+	created := createTestSession(t, app.manager, app.profiles[0])
+	client, response := dialWebSocketTest(t, app.address, webSocketProtocolPrefix+created.Token, "", nil)
+	if response.StatusCode != 101 {
+		t.Fatalf("upgrade = %d", response.StatusCode)
+	}
+	defer client.close()
+	var opens, data []Frame
+	for stream := uint32(1); stream <= streams; stream++ {
+		opens = append(opens, Frame{Type: FrameOpen, StreamID: stream})
+		data = append(data, Frame{Type: FrameData, StreamID: stream, Payload: make([]byte, chunk)})
+	}
+	client.write(t, ws.OpBinary, true, testFrameBatch(t, opens...))
+	eventually(t, time.Second, func() bool {
+		created.Session.mu.Lock()
+		defer created.Session.mu.Unlock()
+		return len(created.Session.streams) == streams
+	})
+	release := fillUplinkBudget(t, created.Session)
+	written := make(chan error, 1)
+	go func() {
+		written <- client.writeFrame(ws.MaskFrame(ws.NewFrame(ws.OpBinary, true, testFrameBatch(t, data...))))
+	}()
+	time.Sleep(50 * time.Millisecond)
+	release()
+	for received := 0; received < streams*chunk; {
+		frames, err := readWebSocketBatchResult(t, client, 3*time.Second)
+		if err != nil {
+			t.Fatalf("echo stalled after %d of %d bytes: %v", received, streams*chunk, err)
+		}
+		for _, frame := range frames {
+			if frame.Type == FrameData {
+				received += len(frame.Payload)
+			}
+		}
+	}
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestHTTPServerWebSocketBudgetWaitDefersLiveness checks that a client whose
+// pongs wait behind a held frame is not closed by liveness. The wait ends
+// with a 1011 close frame after the backpressure timeout.
+func TestHTTPServerWebSocketBudgetWaitDefersLiveness(t *testing.T) {
+	const timeout = time.Second
+	app := newHTTPTestApplicationWithConfig(t, 100*time.Millisecond, func(config *ManagerConfig) {
+		config.Carrier = CarrierWebSocket
+	}, func(config *HTTPServerConfig) {
+		config.webSocketBackpressureTimeout = timeout
+		config.webSocketBackpressureRetry = 10 * time.Millisecond
+	})
+	created := createTestSession(t, app.manager, app.profiles[0])
+	client, response := dialWebSocketTest(t, app.address, webSocketProtocolPrefix+created.Token, "", nil)
+	if response.StatusCode != 101 {
+		t.Fatalf("upgrade = %d", response.StatusCode)
+	}
+	defer client.close()
+	fillUplinkBudget(t, created.Session)
+	client.writeRaw(t, maskedClientHeader(t, ws.OpBinary, true, 1))
+	started := time.Now()
+	for {
+		opcode, payload, err := client.readResult(3 * timeout)
+		if err != nil {
+			t.Fatalf("after %v: no close frame: %v", time.Since(started).Round(time.Millisecond), err)
+		}
+		switch opcode {
+		case ws.OpPing:
+			// The server can close between its ping and this answer.
+			_ = client.writeFrame(ws.MaskFrame(ws.NewFrame(ws.OpPong, true, payload)))
+		case ws.OpClose:
+			if elapsed := time.Since(started); len(payload) < 2 ||
+				ws.StatusCode(binary.BigEndian.Uint16(payload)) != ws.StatusInternalServerError || elapsed < timeout {
+				t.Fatalf("close %x after %v, want 1011 after %v", payload, elapsed.Round(time.Millisecond), timeout)
+			}
+			return
+		}
+	}
+}
+
+// TestWebSocketDecoderChargesEmptyFragments checks that continuation frames
+// without payload reach the decoder-owned limit.
+func TestWebSocketDecoderChargesEmptyFragments(t *testing.T) {
+	const limit = 1024
+	decoder, err := newWebSocketDecoder(maxWebSocketMessageBytes, func(size int) bool { return size <= limit })
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := maskedClientFrame(t, ws.OpBinary, false, []byte("x"))
+	empty := maskedClientFrame(t, ws.OpContinuation, false, nil)
+	for range limit {
+		input = append(input, empty...)
+	}
+	frames := 0
+	for len(input) != 0 {
+		consumed, _, _, emitted, decodeErr := decoder.DecodeBounded(input, maxWebSocketPayloadBytesPerTraffic)
+		if errors.Is(decodeErr, errWebSocketResource) {
+			if frames > limit/webSocketFragmentBytes {
+				t.Fatalf("limit reached after %d empty fragments, want at most %d", frames, limit/webSocketFragmentBytes)
+			}
+			return
+		}
+		if decodeErr != nil || emitted || consumed == 0 {
+			t.Fatalf("decode: consumed=%d emitted=%t err=%v", consumed, emitted, decodeErr)
+		}
+		frames += consumed / len(empty)
+		input = input[consumed:]
+	}
+	t.Fatal("empty fragments never reached the decoder-owned limit")
+}
+
+// TestHTTPServerWebSocketEmptyFragmentFloodCloses1011 checks through real gnet
+// that a flood of empty continuation frames ends with 1011 at the
+// decoder-owned limit, even for a client that answers pings.
+func TestHTTPServerWebSocketEmptyFragmentFloodCloses1011(t *testing.T) {
+	const messageLimit = 4 * 1024
+	app := newHTTPTestApplicationWithConfig(t, 5*time.Second, func(config *ManagerConfig) {
+		config.Carrier = CarrierWebSocket
+		config.Limits.MaxBodyBytes = messageLimit
+		config.Limits.CarrierBatchBytes = messageLimit
+	}, nil)
+	created := createTestSession(t, app.manager, app.profiles[0])
+	client, response := dialWebSocketTest(t, app.address, webSocketProtocolPrefix+created.Token, "", nil)
+	if response.StatusCode != 101 {
+		t.Fatalf("upgrade = %d", response.StatusCode)
+	}
+	defer client.close()
+	empty := maskedClientFrame(t, ws.OpContinuation, false, nil)
+	wire := maskedClientFrame(t, ws.OpBinary, false, []byte("x"))
+	// More empty frames than 2*messageLimit/webSocketFragmentBytes.
+	for range 4 * messageLimit / webSocketFragmentBytes {
+		wire = append(wire, empty...)
+	}
+	client.writeRaw(t, wire)
+	expectWebSocketCloseCode(t, client, ws.StatusInternalServerError, 5*time.Second)
 }

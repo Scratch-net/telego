@@ -105,7 +105,8 @@ func TestWebSocketDecoderReservesBeforePayloadAllocation(t *testing.T) {
 	if !errors.Is(decodeErr, errWebSocketResource) || consumed != 0 || transformed != 0 || emitted {
 		t.Fatalf("rejected frame: consumed=%d transformed=%d emitted=%t err=%v", consumed, transformed, emitted, decodeErr)
 	}
-	if len(requests) != 1 || requests[0] != announced {
+	// One fragment record per data frame is charged with the payload.
+	if len(requests) != 1 || requests[0] != announced+webSocketFragmentBytes {
 		t.Fatalf("reservation requests = %v", requests)
 	}
 	if decoder.pending != nil || decoder.messageBytes != 0 || decoder.firstPayload != nil || decoder.firstFragment != nil {

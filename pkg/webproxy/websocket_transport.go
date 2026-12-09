@@ -353,7 +353,6 @@ type webSocketConnection struct {
 	inputOverLimit      bool // owner-only: a frame exceeds decoderOwnedLimit
 	budgetWaitSince     time.Time
 	budgetRetry         *time.Timer
-	budgetRetryID       uint64
 	controlInputBytes   int
 	controlOutputItems  int
 	current             *webSocketOutbound
@@ -488,7 +487,7 @@ func (w *webSocketConnection) boundUnreadInput(
 	if emittedControl && buffered >= maxWebSocketControlInputBytes-w.controlInputBytes {
 		// The limits above close control floods. Other input behind one control
 		// frame waits without new socket reads until the owner decodes it.
-		if drainBeforeRead(connection) {
+		if w.pauseRead(connection) {
 			return false, nil
 		}
 		_, err := connection.Discard(buffered)
@@ -498,93 +497,28 @@ func (w *webSocketConnection) boundUnreadInput(
 		return false, nil
 	}
 	// Small fragments are not a flood by themselves: Chromium splits large
-	// messages and can send fragments of about 100 bytes.
-	if drainBeforeRead(connection) {
+	// messages and can send fragments of about 100 bytes. The owner decodes
+	// them at the armDrainWake pace while socket reads wait.
+	if w.pauseRead(connection) {
 		return false, nil
 	}
 	_, err := connection.Discard(buffered)
 	return true, err
 }
 
-// pauseReadForUplink keeps a frame that the input budgets cannot admit in
-// gnet's input buffer and stops socket reads. A pending uplink releases its
-// input budget when it finishes, and its result wakes the owner, which then
-// resumes reads and retries the frame. Without a pending uplink, nothing
-// wakes the owner, so it returns false and the caller closes the connection.
-func (w *webSocketConnection) pauseReadForUplink(connection gnet.Conn) bool {
-	if w.uplinkPending == 0 {
-		return false
-	}
+// pauseRead stops socket reads while the owner still has retained input to
+// decode or a frame waits for input budget. One flag covers every reason:
+// the owner continues through its own wakes (continuation, armDrainWake,
+// uplink results, the budget retry timer) and resumes reads only after a
+// callback in which the decoder needs more input. gnet's ResumeRead then
+// finds no work and enables reads without a decode loop of its own.
+func (w *webSocketConnection) pauseRead(connection any) bool {
 	controller, ok := connection.(gnet.ReadController)
 	if !ok || controller.PauseRead() != nil {
 		return false
 	}
 	w.readPaused = true
 	return true
-}
-
-// pauseReadForInput keeps a frame that the input budgets cannot admit. With a
-// pending uplink, its result retries the frame. Otherwise other lanes, other
-// sessions, or the session's own queues hold the budget and do not wake this
-// connection, so it retries like a blocked uplink: every backpressureRetry,
-// until backpressureTimeout after the first failure. Then, for a frame that
-// no budget can admit, or without read control, it returns false and the
-// caller closes the connection.
-func (w *webSocketConnection) pauseReadForInput(connection gnet.Conn) bool {
-	if w.inputOverLimit {
-		return false
-	}
-	if w.uplinkPending != 0 {
-		return w.pauseReadForUplink(connection)
-	}
-	now := time.Now()
-	if w.budgetWaitSince.IsZero() {
-		w.budgetWaitSince = now
-	} else if now.Sub(w.budgetWaitSince) >= w.backpressureTimeout {
-		return false
-	}
-	controller, ok := connection.(gnet.ReadController)
-	if !ok || controller.PauseRead() != nil {
-		return false
-	}
-	w.readPaused = true
-	w.stopBudgetRetry()
-	id := w.budgetRetryID
-	w.budgetRetry = time.AfterFunc(w.backpressureRetry, func() {
-		_ = connection.EventLoop().Execute(context.Background(), gnet.RunnableFunc(func(context.Context) error {
-			if w.phase == webSocketOpen && w.budgetRetryID == id {
-				// ResumeRead fails only for a closed connection.
-				_ = w.resumeRead(connection)
-			}
-			return nil
-		}))
-	})
-	return true
-}
-
-// clearBudgetWait ends a budget wait after the owner admits or rejects the
-// held frame for another reason.
-func (w *webSocketConnection) clearBudgetWait() {
-	if !w.budgetWaitSince.IsZero() {
-		w.budgetWaitSince = time.Time{}
-		w.stopBudgetRetry()
-	}
-}
-
-func (w *webSocketConnection) stopBudgetRetry() {
-	w.budgetRetryID++
-	if w.budgetRetry != nil {
-		w.budgetRetry.Stop()
-		w.budgetRetry = nil
-	}
-}
-
-// drainBeforeRead stops socket reads until the owner decodes the retained
-// input: gnet's ResumeRead wakes the owner for each retry and enables reads
-// again only after the input is consumed or a callback makes no progress.
-func drainBeforeRead(connection webSocketInboundBuffer) bool {
-	controller, ok := connection.(gnet.ReadController)
-	return ok && controller.PauseRead() == nil && controller.ResumeRead() == nil
 }
 
 func (w *webSocketConnection) resumeRead(connection gnet.Conn) error {
@@ -593,6 +527,73 @@ func (w *webSocketConnection) resumeRead(connection gnet.Conn) error {
 	}
 	w.readPaused = false
 	return connection.(gnet.ReadController).ResumeRead()
+}
+
+// pauseReadForUplink holds a deferred frame while uplinks are pending. Each
+// uplink result wakes the owner, which then retries the frame.
+func (w *webSocketConnection) pauseReadForUplink(connection gnet.Conn) bool {
+	return w.uplinkPending != 0 && w.pauseRead(connection)
+}
+
+// pauseReadForInput holds a frame that the input budgets cannot admit. With a
+// pending uplink, its result retries the frame. Otherwise other lanes, other
+// sessions, or the session's own queues hold the budget and do not wake this
+// connection, so it retries like a blocked uplink: every backpressureRetry,
+// until backpressureTimeout passes without decoding progress. Then, for a
+// frame that no budget can admit, or without read control, it returns false
+// and the caller closes the connection.
+func (w *webSocketConnection) pauseReadForInput(connection gnet.Conn) bool {
+	if w.inputOverLimit {
+		return false
+	}
+	if w.uplinkPending != 0 {
+		return w.pauseRead(connection)
+	}
+	now := time.Now()
+	if w.budgetWaitSince.IsZero() {
+		w.budgetWaitSince = now
+	} else if now.Sub(w.budgetWaitSince) >= w.backpressureTimeout {
+		return false
+	}
+	if !w.pauseRead(connection) {
+		return false
+	}
+	w.stopBudgetRetry()
+	// A late timer only adds a harmless retry.
+	w.budgetRetry = time.AfterFunc(w.backpressureRetry, func() { _ = connection.Wake(nil) })
+	return true
+}
+
+// clearBudgetWait ends a budget wait after decoding progress or a result
+// other than missing budget. A later failure starts a new wait.
+func (w *webSocketConnection) clearBudgetWait(connection gnet.Conn) {
+	if w.budgetWaitSince.IsZero() {
+		return
+	}
+	w.budgetWaitSince = time.Time{}
+	w.stopBudgetRetry()
+	w.refreshDeferredLiveness(connection)
+}
+
+func (w *webSocketConnection) stopBudgetRetry() {
+	if w.budgetRetry != nil {
+		w.budgetRetry.Stop()
+		w.budgetRetry = nil
+	}
+}
+
+// inputWaiting reports a pending uplink or a budget wait. Either one holds
+// the client's later frames, including pongs, behind earlier input.
+func (w *webSocketConnection) inputWaiting() bool {
+	return w.uplinkPending != 0 || !w.budgetWaitSince.IsZero()
+}
+
+// refreshDeferredLiveness gives a fresh liveness period after a liveness
+// expiry that a pending uplink or a budget wait deferred.
+func (w *webSocketConnection) refreshDeferredLiveness(connection gnet.Conn) {
+	if w.livenessExpired && !w.inputWaiting() && w.phase == webSocketOpen {
+		w.touchLiveness(connection)
+	}
 }
 
 func (w *webSocketConnection) hasDenseControlSuffix(input []byte) bool {
@@ -718,7 +719,12 @@ func (w *webSocketConnection) downlinkLoop(connection gnet.Conn) {
 		}
 		if err != nil {
 			if w.ctx.Err() == nil {
-				w.fail(connection, ws.StatusProtocolError, "downlink_error")
+				if errors.Is(err, ErrClosed) {
+					// session_closed can race this failure for the one slot.
+					w.fail(connection, ws.StatusNormalClosure, "session_closed")
+				} else {
+					w.fail(connection, ws.StatusProtocolError, "downlink_error")
+				}
 			}
 			return
 		}
@@ -804,7 +810,7 @@ func (w *webSocketConnection) livenessTimerFired(connection gnet.Conn) {
 		if w.phase != webSocketOpen || time.Now().Before(w.livenessAt) {
 			return nil
 		}
-		if w.uplinkPending != 0 {
+		if w.inputWaiting() {
 			w.livenessExpired = true
 			return nil
 		}
@@ -871,6 +877,10 @@ func (w *webSocketConnection) beginClose(
 	w.cancel()
 	w.stopHeartbeat()
 	w.stopBudgetRetry()
+	// The closing phase discards input without decoding it. Read it again,
+	// so unread input does not turn the close into a TCP reset. ResumeRead
+	// fails only for a closed connection.
+	_ = w.resumeRead(connection)
 	w.livenessID++
 	if w.liveness != nil {
 		w.liveness.Stop()
@@ -1064,10 +1074,6 @@ uplinkResults:
 				return gnet.Close
 			}
 			transport.uplinkPending--
-			// The finished uplink released its input budget. Retry the held frame.
-			if err := transport.resumeRead(connection); err != nil {
-				return gnet.Close
-			}
 			if result.code != 0 {
 				transport.noteClose("uplink_error", result.code)
 				if !transport.beginClose(connection, result.code, nil) {
@@ -1078,9 +1084,7 @@ uplinkResults:
 			break uplinkResults
 		}
 	}
-	if transport.livenessExpired && transport.uplinkPending == 0 && transport.phase == webSocketOpen {
-		transport.touchLiveness(connection)
-	}
+	transport.refreshDeferredLiveness(connection)
 	if transport.phase == webSocketClosing {
 		// A blocked close write can span many read callbacks. Drop each read
 		// without decoding it; the existing write deadline still bounds close.
@@ -1098,6 +1102,9 @@ uplinkResults:
 
 	buffered := connection.InboundBuffered()
 	if buffered == 0 {
+		if err := transport.resumeRead(connection); err != nil {
+			return gnet.Close
+		}
 		return gnet.None
 	}
 	peeked, err := connection.Peek(min(buffered, maxWebSocketPayloadBytesPerTraffic))
@@ -1105,10 +1112,17 @@ uplinkResults:
 		return gnet.Close
 	}
 	if !transport.canDecodeWhileUplinkPending(peeked) {
-		// Deferred control or invalid frames still occupy gnet's input buffer.
-		// Bound that storage while the uplink worker retries backpressure:
-		// past one quantum, stop socket reads until an uplink result.
-		if buffered <= maxWebSocketControlInputBytes || transport.pauseReadForUplink(connection) {
+		// Deferred control or invalid frames, or an incomplete header, still
+		// occupy gnet's input buffer while the uplink worker retries
+		// backpressure. Socket reads continue up to one quantum and stop past
+		// it until an uplink result.
+		if buffered <= maxWebSocketControlInputBytes {
+			if err := transport.resumeRead(connection); err != nil {
+				return gnet.Close
+			}
+			return gnet.None
+		}
+		if transport.pauseReadForUplink(connection) {
 			return gnet.None
 		}
 		if _, err := connection.Discard(buffered); err != nil {
@@ -1124,8 +1138,8 @@ uplinkResults:
 		peeked,
 		maxWebSocketPayloadBytesPerTraffic,
 	)
-	if !errors.Is(decodeErr, errWebSocketResource) {
-		transport.clearBudgetWait()
+	if consumed != 0 || !errors.Is(decodeErr, errWebSocketResource) {
+		transport.clearBudgetWait(connection)
 	}
 	emittedControl := emitted && (message.typeID == webSocketMessagePing ||
 		message.typeID == webSocketMessagePong || message.typeID == webSocketMessageClose)
@@ -1237,6 +1251,16 @@ uplinkResults:
 			} else {
 				_ = connection.Wake(nil)
 			}
+		}
+	}
+	// Socket reads continue once the decoder needs more input: nothing is
+	// buffered, or it stopped without a limit or an event in a window that
+	// held all buffered input.
+	if transport.readPaused && transport.phase == webSocketOpen && decodeErr == nil &&
+		(connection.InboundBuffered() == 0 ||
+			(!emitted && work.limit == webSocketDecodeNoLimit && len(peeked) == buffered)) {
+		if err := transport.resumeRead(connection); err != nil {
+			return gnet.Close
 		}
 	}
 	action := h.pumpWebSocketWrites(connection, state, transport)

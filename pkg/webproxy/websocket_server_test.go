@@ -448,55 +448,50 @@ func TestHTTPServerWebSocketFragmentationControlAndMasking(t *testing.T) {
 	})
 }
 
-// A fast flood of small continuation frames waits without new socket reads
-// while more than one input quantum is retained, and it is not closed with
-// 1011. Fragments do not refresh liveness, so the message that never
-// completes ends with the liveness timeout.
-func TestHTTPServerWebSocketDenseFragmentFloodExpires(t *testing.T) {
-	const longPoll = 200 * time.Millisecond
-	for name, payload := range map[string][]byte{
-		"zero": nil,
-		"tiny": {1},
-	} {
-		t.Run(name, func(t *testing.T) {
-			application := newHTTPTestApplicationWithConfig(t, longPoll, func(config *ManagerConfig) {
-				config.Carrier = CarrierWebSocket
-			}, nil)
-			created := createTestSession(t, application.manager, application.profiles[0])
-			client, response := dialWebSocketTest(t, application.address,
-				webSocketProtocolPrefix+created.Token, "", nil)
-			if response.StatusCode != http.StatusSwitchingProtocols {
-				t.Fatalf("upgrade = %d", response.StatusCode)
-			}
-			defer client.close()
+// A 200 KB message in 1000-byte fragments, each after an empty fragment,
+// retains more than one input quantum behind frame-limited decode callbacks.
+// Socket reads wait instead of a 1011 close, and the message is delivered.
+func TestHTTPServerWebSocketSmallFragmentMessageCompletes(t *testing.T) {
+	application := newHTTPTestApplicationWithConfig(t, 5*time.Second, func(config *ManagerConfig) {
+		config.Carrier = CarrierWebSocket
+	}, nil)
+	created := createTestSession(t, application.manager, application.profiles[0])
+	client, response := dialWebSocketTest(t, application.address,
+		webSocketProtocolPrefix+created.Token, "", nil)
+	if response.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade = %d", response.StatusCode)
+	}
+	defer client.close()
+	client.write(t, ws.OpBinary, true, testFrameBatch(t, Frame{Type: FrameOpen, StreamID: 1}))
 
-			continuation := maskedClientFrame(t, ws.OpContinuation, false, payload)
-			wire := maskedClientFrame(t, ws.OpBinary, false, []byte("start"))
-			floodBytes := 4 * maxWebSocketControlInputBytes
-			for len(wire)+len(continuation) <= floodBytes {
-				wire = append(wire, continuation...)
+	payload := make([]byte, 200*1000)
+	for index := range payload {
+		payload[index] = byte(index % 251)
+	}
+	batch := testFrameBatch(t, Frame{Type: FrameData, StreamID: 1, Payload: payload})
+	empty := maskedClientFrame(t, ws.OpContinuation, false, nil)
+	wire := maskedClientFrame(t, ws.OpBinary, false, batch[:1000])
+	for offset := 1000; offset < len(batch); offset += 1000 {
+		end := min(offset+1000, len(batch))
+		wire = append(wire, empty...)
+		wire = append(wire, maskedClientFrame(t, ws.OpContinuation, end == len(batch), batch[offset:end])...)
+	}
+	client.writeRaw(t, wire)
+
+	var echoed []byte
+	for len(echoed) < len(payload) {
+		frames, err := readWebSocketBatchResult(t, client, 5*time.Second)
+		if err != nil {
+			t.Fatalf("after %d of %d echoed bytes: %v", len(echoed), len(payload), err)
+		}
+		for _, frame := range frames {
+			if frame.Type == FrameData && frame.StreamID == 1 {
+				echoed = append(echoed, frame.Payload...)
 			}
-			client.writeRaw(t, wire)
-			if err := client.connection.SetReadDeadline(time.Now().Add(20 * longPoll)); err != nil {
-				t.Fatal(err)
-			}
-			for {
-				header, err := ws.ReadHeader(client.reader)
-				if err != nil {
-					if connectionErr, ok := errors.AsType[net.Error](err); ok && connectionErr.Timeout() {
-						t.Fatal("fragment flood did not expire")
-					}
-					return
-				}
-				body := make([]byte, header.Length)
-				if _, err := io.ReadFull(client.reader, body); err != nil {
-					return
-				}
-				if header.OpCode == ws.OpClose {
-					t.Fatalf("fragment flood closed with %x", body)
-				}
-			}
-		})
+		}
+	}
+	if !bytes.Equal(echoed, payload) {
+		t.Fatal("fragmented message changed")
 	}
 }
 
@@ -1183,10 +1178,14 @@ func TestHTTPServerWebSocketResourceExhaustionCloses1011(t *testing.T) {
 	if !reserved {
 		t.Fatal("failed to exhaust session uplink budget")
 	}
+	started := time.Now()
 	if _, err := client.connection.Write(maskedClientHeader(t, ws.OpBinary, true, 1)); err != nil {
 		t.Fatal(err)
 	}
 	expectWebSocketCloseCode(t, client, ws.StatusInternalServerError, time.Second)
+	if elapsed := time.Since(started); elapsed < 100*time.Millisecond {
+		t.Fatalf("closed after %v, before the backpressure timeout", elapsed)
+	}
 }
 
 // A frame waits while another holder, such as another lane or a session
