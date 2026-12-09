@@ -1515,11 +1515,7 @@ func (s *Session) uplinkPendingLimits() (int, int) {
 // stop the next uplink message, and full carrier input cannot stop the
 // downlink. See directionReserves for small configurations.
 func (s *Session) directionPendingLimits() (upCost, upItems, downCost, downItems int) {
-	baseCost, baseItems := s.uplinkPendingLimits()
-	upReserveCost, downReserveCost, upReserveItems, downReserveItems := directionReserves(s.limits, baseCost, baseItems, 0, 0)
-	upCost, upItems = subtractReserve(baseCost, baseItems, upReserveCost, upReserveItems)
-	downCost, downItems = subtractReserve(baseCost, baseItems, downReserveCost, downReserveItems)
-	return upCost, upItems, downCost, downItems
+	return sessionDirectionLimits(s.limits, s.backendFactory != nil)
 }
 
 // isUplinkPendingClass reports a class whose charges count as uplink usage:
@@ -1561,28 +1557,31 @@ func (s *Session) reservePendingLocked(cost, items int, class pendingClass) bool
 // global budget: its class limit on all pending charges, and for carrier
 // input, downlink, and handoff admission also a direction limit.
 //
-// Handoff and control charges can take the downlink over its limit, handoff
-// by at most its reserve and control within its reserve. Both reserves are
-// outside the base, so carrier input does not count that excess against the
-// base: a full downlink always leaves it one maximum message, and the session
-// limit still holds.
+// Handoff charges can take the downlink over its limit by the handoff margin,
+// and control charges by the control reserve. Both lie outside the base, so
+// carrier input and backend input do not count that excess against their
+// class limits: a full downlink leaves carrier input one maximum message and
+// backend input its headroom. No class takes the session over its limit.
 func (s *Session) pendingRoomLocked(class pendingClass) (int, int) {
 	costLimit, itemLimit := s.classPendingLimits(class)
 	cost, items := costLimit-s.pendingCost, itemLimit-s.pendingItems
 	upCost, upItems, downCost, downItems := s.directionPendingLimits()
 	downUsedCost, downUsedItems := s.pendingCost-s.upCost, s.pendingItems-s.upItems
 	switch class {
-	case pendingUplink:
-		cost = min(upCost-s.upCost, costLimit-s.upCost-min(downUsedCost, downCost),
-			s.limits.MaxPendingPerSession-s.pendingCost)
-		items = min(upItems-s.upItems, itemLimit-s.upItems-min(downUsedItems, downItems),
-			s.limits.MaxPendingItemsPerSession-s.pendingItems)
+	case pendingUplink, pendingBackendInput:
+		heldCost, heldItems := downlinkExcessHeld(s.limits, s.backendFactory != nil,
+			downUsedCost-downCost, downUsedItems-downItems, 1)
+		cost = min(cost+heldCost, s.limits.MaxPendingPerSession-s.pendingCost)
+		items = min(items+heldItems, s.limits.MaxPendingItemsPerSession-s.pendingItems)
+		if class == pendingUplink {
+			cost, items = min(cost, upCost-s.upCost), min(items, upItems-s.upItems)
+		}
 	case pendingDownlink:
 		cost, items = min(cost, downCost-downUsedCost), min(items, downItems-downUsedItems)
 	case pendingHandoff:
-		handoffCost, handoffItems := backendHandoffReserve(s.limits)
-		cost = min(cost, downCost+handoffCost-downUsedCost)
-		items = min(items, downItems+handoffItems-downUsedItems)
+		marginCost, marginItems := handoffMargin(s.limits)
+		cost = min(cost, downCost+marginCost-downUsedCost)
+		items = min(items, downItems+marginItems-downUsedItems)
 	}
 	return cost, items
 }

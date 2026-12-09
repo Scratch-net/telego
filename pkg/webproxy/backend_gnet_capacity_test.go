@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -292,5 +294,134 @@ func TestGnetBackendPausesForSlowClient(t *testing.T) {
 	}
 	if received != total {
 		t.Fatalf("received %d of %d", received, total)
+	}
+}
+
+// TestGnetAppliedUplinkReachesBackendBesideFullDownlink lets partly moved
+// output chunks of many streams take the downlink over its limit, and holds
+// the carrier input room, as the prepay of a fragmented WebSocket message
+// does. Uplink data that the session already applied must still reach the
+// backend, because backend input keeps its headroom.
+func TestGnetAppliedUplinkReachesBackendBesideFullDownlink(t *testing.T) {
+	const streams, grant = 24, 60_000
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var received, accepted atomic.Int64
+	start, done := make(chan struct{}), make(chan struct{})
+	var served sync.WaitGroup
+	t.Cleanup(func() {
+		close(done)
+		_ = listener.Close()
+		served.Wait()
+	})
+	served.Go(func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			served.Go(func() {
+				buffer := make([]byte, 64*1024)
+				for {
+					n, err := conn.Read(buffer)
+					received.Add(int64(n))
+					if err != nil {
+						return
+					}
+				}
+			})
+			served.Go(func() {
+				defer conn.Close()
+				select {
+				case <-start:
+				case <-done:
+					return
+				}
+				chunk := make([]byte, 900_000)
+				for range 3 {
+					if _, err := conn.Write(chunk); err != nil {
+						return
+					}
+				}
+				<-done
+			})
+		}
+	})
+	app := newHTTPTestApplicationWithConfig(t, 200*time.Millisecond, func(config *ManagerConfig) {
+		config.Backend = listener.Addr().String()
+		config.BackendFactory = GnetBackendFactory(nil)
+		config.Carrier = CarrierWebSocket
+	}, nil)
+	_, session, _ := createOwnerTestSession(t, app)
+	defer session.Close()
+	var frames []Frame
+	for id := uint32(1); id <= streams; id++ {
+		frames = append(frames, Frame{Type: FrameOpen, StreamID: id})
+	}
+	if _, err := session.ProcessUp(1, testFrameBatch(t, frames...)); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 3*time.Second, func() bool { return accepted.Load() == streams })
+	session.mu.Lock()
+	for _, state := range session.streams {
+		state.sendCredit = 0
+	}
+	session.mu.Unlock()
+	close(start)
+	settle := func() {
+		var last [2]int
+		for range 50 {
+			time.Sleep(100 * time.Millisecond)
+			session.mu.Lock()
+			current := [2]int{session.pendingCost, session.upCost}
+			session.mu.Unlock()
+			if current == last {
+				return
+			}
+			last = current
+		}
+	}
+	settle()
+	frames = frames[:0]
+	for id := uint32(1); id <= streams; id++ {
+		window, err := WindowPayload(grant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames = append(frames, Frame{Type: FrameWindow, StreamID: id, Payload: window})
+	}
+	if _, err := session.ProcessUp(2, testFrameBatch(t, frames...)); err != nil {
+		t.Fatal(err)
+	}
+	settle()
+	session.mu.Lock()
+	_, _, downCost, _ := session.directionPendingLimits()
+	over := session.pendingCost - session.upCost - downCost
+	room, roomItems := session.pendingRoomLocked(pendingUplink)
+	// Leave room for the small charges of the next uplink batch.
+	holdCost, holdItems := room-64*1024, roomItems-16
+	held := holdCost > 0 && holdItems > 0 && session.reservePendingLocked(holdCost, holdItems, pendingUplink)
+	session.mu.Unlock()
+	if over <= 0 || !held {
+		t.Fatalf("setup: downlink over its limit by %d, carrier input room %d/%d", over, room, roomItems)
+	}
+	defer func() {
+		session.mu.Lock()
+		session.releaseUpPendingLocked(holdCost, holdItems)
+		session.mu.Unlock()
+	}()
+	before := received.Load()
+	if _, err := session.ProcessUp(3, testFrameBatch(t, Frame{Type: FrameData, StreamID: 1, Payload: make([]byte, 1000)})); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && received.Load()-before < 1000 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := received.Load() - before; got < 1000 {
+		t.Fatalf("downlink over its limit by %d: %d of 1000 applied bytes reached the backend", over, got)
 	}
 }

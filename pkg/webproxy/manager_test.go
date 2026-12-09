@@ -349,6 +349,12 @@ func TestManagerRejectsInvalidConfigAndDuplicateCapabilities(t *testing.T) {
 		{"oversized carrier", func(config *ManagerConfig) { config.Limits.CarrierBatchBytes = maxCarrierBatchBytes + 1 }},
 		{"small global streams", func(config *ManagerConfig) { config.Limits.MaxStreams = config.Limits.MaxStreamsPerSession - 1 }},
 		{"zero timeout", func(config *ManagerConfig) { config.Timeouts.BackendDial = 0 }},
+		{"downlink without a data frame", func(config *ManagerConfig) {
+			controlCost, _, _ := pendingControlReserve(config.Limits)
+			config.Limits.MaxSessions = 1
+			config.Limits.MaxPendingPerSession = controlCost + FrameHeaderSize + queueItemCost
+			config.Limits.MaxPendingGlobal = config.Limits.MaxPendingPerSession
+		}},
 		{"small WebSocket session budget", func(config *ManagerConfig) {
 			config.Carrier = CarrierWebSocket
 			config.Limits.MaxPendingPerSession = 6 << 20

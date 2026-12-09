@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -994,10 +995,10 @@ func TestDialBackendReadFitsGlobalCapacity(t *testing.T) {
 	}
 }
 
-// TestSessionDownlinkOverLimitLeavesOneMessage checks that handoff and
-// control charges over the downlink limit leave carrier input one maximum
-// message, and that the session limit still holds.
-func TestSessionDownlinkOverLimitLeavesOneMessage(t *testing.T) {
+// TestSessionDownlinkOverLimitKeepsUplinkRoom checks that handoff and control
+// charges over the downlink limit leave carrier input one maximum message,
+// and that backend input then keeps its headroom over full carrier input.
+func TestSessionDownlinkOverLimitKeepsUplinkRoom(t *testing.T) {
 	app := newHTTPTestApplicationWithConfig(t, time.Second, func(config *ManagerConfig) {
 		config.BackendFactory = func(BackendOpenOptions) (Backend, error) { return nil, ErrClosed }
 	}, nil)
@@ -1006,7 +1007,7 @@ func TestSessionDownlinkOverLimitLeavesOneMessage(t *testing.T) {
 	defer session.mu.Unlock()
 	upCost, upItems := maxUplinkBatchCharges(session.limits)
 	controlCost, controlItems, _ := pendingControlReserve(session.limits)
-	handoffCost, handoffItems := backendHandoffReserve(session.limits)
+	marginCost, marginItems := handoffMargin(session.limits)
 	_, _, downCost, downItems := session.directionPendingLimits()
 	for _, class := range []pendingClass{pendingDownlink, pendingHandoff, pendingControl} {
 		cost, items := session.pendingRoomLocked(class)
@@ -1017,23 +1018,27 @@ func TestSessionDownlinkOverLimitLeavesOneMessage(t *testing.T) {
 			t.Fatalf("cannot fill class %d with %d/%d", class, cost, items)
 		}
 	}
-	if overCost, overItems := session.pendingCost-downCost, session.pendingItems-downItems; overCost > handoffCost+controlCost || overItems > handoffItems+controlItems {
-		t.Fatalf("downlink over its limit by %d/%d, want at most %d/%d", overCost, overItems, handoffCost+controlCost, handoffItems+controlItems)
+	if overCost, overItems := session.pendingCost-downCost, session.pendingItems-downItems; overCost > marginCost+controlCost || overItems > marginItems+controlItems {
+		t.Fatalf("downlink over its limit by %d/%d, want at most %d/%d", overCost, overItems, marginCost+controlCost, marginItems+controlItems)
 	}
-	if cost, items := session.pendingRoomLocked(pendingUplink); cost < upCost || items < upItems {
+	cost, items := session.pendingRoomLocked(pendingUplink)
+	if cost < upCost || items < upItems {
 		t.Fatalf("carrier input room %d/%d, want at least %d/%d", cost, items, upCost, upItems)
 	}
-	if !session.reservePendingLocked(upCost, upItems, pendingUplink) {
-		t.Fatal("full downlink blocked one maximum message")
+	if !session.reservePendingLocked(cost, items, pendingUplink) {
+		t.Fatal("cannot reserve the carrier input room")
+	}
+	if cost, items := session.pendingRoomLocked(pendingBackendInput); cost < marginCost || items < marginItems {
+		t.Fatalf("backend input room %d/%d over full carrier input, want at least %d/%d", cost, items, marginCost, marginItems)
 	}
 	if session.pendingCost > session.limits.MaxPendingPerSession || session.pendingItems > session.limits.MaxPendingItemsPerSession {
 		t.Fatalf("pending %d/%d over the session limit", session.pendingCost, session.pendingItems)
 	}
 }
 
-// TestManagerDownlinkOverLimitLeavesUplinkShare checks the same across
-// sessions with the handoff and control reserves of all sessions.
-func TestManagerDownlinkOverLimitLeavesUplinkShare(t *testing.T) {
+// TestManagerDownlinkOverLimitKeepsUplinkRoom checks the same across sessions
+// with the handoff margins and control reserves of all sessions.
+func TestManagerDownlinkOverLimitKeepsUplinkRoom(t *testing.T) {
 	app := newHTTPTestApplicationWithConfig(t, time.Second, func(config *ManagerConfig) {
 		config.BackendFactory = func(BackendOpenOptions) (Backend, error) { return nil, ErrClosed }
 	}, nil)
@@ -1043,6 +1048,7 @@ func TestManagerDownlinkOverLimitLeavesUplinkShare(t *testing.T) {
 	byteLimit, itemLimit := m.pendingBudgetLimits(pendingUplink)
 	upBytes, upItems := maxUplinkBatchCharges(m.limits)
 	controlBytes, controlItems, _ := pendingControlReserve(m.limits)
+	marginBytes, marginItems := m.handoffBudgetMargin()
 	sessions := m.limits.MaxSessions
 	for _, class := range []pendingClass{pendingDownlink, pendingHandoff, pendingControl} {
 		bytes, items := m.pendingRoomLocked(class)
@@ -1061,7 +1067,109 @@ func TestManagerDownlinkOverLimitLeavesUplinkShare(t *testing.T) {
 	if !m.changePendingBudgetLocked(int(bytes), int(items), pendingUplink) {
 		t.Fatal("cannot reserve the carrier input room")
 	}
+	if bytes, items := m.pendingRoomLocked(pendingBackendInput); bytes < marginBytes || items < marginItems {
+		t.Fatalf("backend input room %d/%d over full carrier input, want at least %d/%d", bytes, items, marginBytes, marginItems)
+	}
 	if m.pendingBytes > int64(m.limits.MaxPendingGlobal) || m.pendingItems > int64(m.limits.MaxPendingItemsGlobal) {
 		t.Fatalf("pending %d/%d over the global limit", m.pendingBytes, m.pendingItems)
+	}
+}
+
+// TestSessionPendingRoomInvariants reserves and releases random charges of
+// every class and checks the budget rules after each step: the session limit
+// holds, handoff stays within its margin over the downlink limit, control
+// keeps its unused reserve, and a full downlink leaves carrier input its
+// share and backend input its headroom over it.
+func TestSessionPendingRoomInvariants(t *testing.T) {
+	app := newHTTPTestApplicationWithConfig(t, time.Second, func(config *ManagerConfig) {
+		config.BackendFactory = func(BackendOpenOptions) (Backend, error) { return nil, ErrClosed }
+	}, nil)
+	_, session, _ := createOwnerTestSession(t, app)
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	limits := session.limits
+	controlCost, controlItems, _ := pendingControlReserve(limits)
+	marginCost, marginItems := handoffMargin(limits)
+	baseCost, baseItems := session.uplinkPendingLimits()
+	inputCost, inputItems := session.classPendingLimits(pendingBackendInput)
+	upCost, upItems, downCost, downItems := session.directionPendingLimits()
+	type charge struct {
+		cost, items int
+		class       pendingClass
+	}
+	classes := []pendingClass{pendingUplink, pendingDownlink, pendingControl, pendingHandoff, pendingBackendInput}
+	for seed := range uint64(3) {
+		random := rand.New(rand.NewPCG(seed, seed))
+		var held []charge
+		controlUsedCost, controlUsedItems, fullSteps := 0, 0, 0
+		for step := range 50_000 {
+			if len(held) != 0 && random.IntN(3) == 0 {
+				index := random.IntN(len(held))
+				released := held[index]
+				held[index] = held[len(held)-1]
+				held = held[:len(held)-1]
+				if isUplinkPendingClass(released.class) {
+					session.releaseUpPendingLocked(released.cost, released.items)
+				} else {
+					session.releasePendingLocked(released.cost, released.items)
+				}
+				if released.class == pendingControl {
+					controlUsedCost -= released.cost
+					controlUsedItems -= released.items
+				}
+			} else {
+				class := classes[random.IntN(len(classes))]
+				cost, items := 1+random.IntN(4<<20), random.IntN(600)
+				if room, roomItems := session.pendingRoomLocked(class); random.IntN(2) == 0 && room > 0 && roomItems >= 0 {
+					cost, items = room, roomItems
+				}
+				if class == pendingControl {
+					// Control frames stay within their reserve.
+					cost, items = min(cost, controlCost-controlUsedCost), min(items, controlItems-controlUsedItems)
+					if cost <= 0 || items < 0 {
+						continue
+					}
+				}
+				if session.reservePendingLocked(cost, items, class) {
+					held = append(held, charge{cost: cost, items: items, class: class})
+					if class == pendingControl {
+						controlUsedCost += cost
+						controlUsedItems += items
+					}
+				}
+			}
+			usedCost, usedItems := session.pendingCost-session.upCost, session.pendingItems-session.upItems
+			switch {
+			case session.pendingCost > limits.MaxPendingPerSession || session.pendingItems > limits.MaxPendingItemsPerSession:
+				t.Fatalf("seed %d step %d: pending %d/%d over the session limit", seed, step, session.pendingCost, session.pendingItems)
+			case usedCost > downCost+marginCost+controlUsedCost || usedItems > downItems+marginItems+controlUsedItems:
+				t.Fatalf("seed %d step %d: downlink %d/%d over its limit and margins", seed, step, usedCost, usedItems)
+			case limits.MaxPendingPerSession-session.pendingCost < controlCost-controlUsedCost ||
+				limits.MaxPendingItemsPerSession-session.pendingItems < controlItems-controlUsedItems:
+				t.Fatalf("seed %d step %d: control lost its unused reserve", seed, step)
+			}
+			if usedCost < downCost || usedItems < downItems {
+				continue
+			}
+			fullSteps++
+			room, roomItems := session.pendingRoomLocked(pendingUplink)
+			if wantCost, wantItems := min(upCost, baseCost-downCost)-session.upCost, min(upItems, baseItems-downItems)-session.upItems; room < wantCost || roomItems < wantItems {
+				t.Fatalf("seed %d step %d: full downlink leaves carrier input %d/%d, want %d/%d", seed, step, room, roomItems, wantCost, wantItems)
+			}
+			room, roomItems = session.pendingRoomLocked(pendingBackendInput)
+			if wantCost, wantItems := inputCost-downCost-session.upCost, inputItems-downItems-session.upItems; room < wantCost || roomItems < wantItems {
+				t.Fatalf("seed %d step %d: full downlink leaves backend input %d/%d, want %d/%d", seed, step, room, roomItems, wantCost, wantItems)
+			}
+		}
+		if fullSteps == 0 {
+			t.Fatalf("seed %d: the downlink was never full", seed)
+		}
+		for _, released := range held {
+			if isUplinkPendingClass(released.class) {
+				session.releaseUpPendingLocked(released.cost, released.items)
+			} else {
+				session.releasePendingLocked(released.cost, released.items)
+			}
+		}
 	}
 }

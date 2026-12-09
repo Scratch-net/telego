@@ -117,28 +117,37 @@ func newBudgetTestFixture(t *testing.T, count int, mutate ...func(*ManagerConfig
 	return x
 }
 
+// fillGlobal makes other sessions hold the rest of the global limit of
+// class and returns the cost.
 func (x *budgetTestFixture) fillGlobal(t *testing.T, class pendingClass) int {
 	t.Helper()
 	x.manager.mu.Lock()
 	limit, _ := x.manager.pendingBudgetLimits(class)
 	cost := limit - int(x.manager.pendingBytes)
 	x.manager.mu.Unlock()
-	// Control has no direction limit, so one producer can take the pool.
-	producer := x.sessions[0]
-	producer.mu.Lock()
-	ok := producer.reservePendingLocked(cost, 0, pendingControl)
-	producer.mu.Unlock()
-	if !ok {
-		t.Fatal("cannot construct global pressure")
-	}
+	x.holdGlobal(cost, 0)
 	return cost
 }
 
+// holdGlobal charges uplink usage of other sessions directly, because no
+// single class may take the pool, and every class counts uplink usage.
+func (x *budgetTestFixture) holdGlobal(cost, items int) {
+	x.manager.mu.Lock()
+	defer x.manager.mu.Unlock()
+	x.manager.pendingBytes += int64(cost)
+	x.manager.pendingItems += int64(items)
+	x.manager.upBytes += int64(cost)
+	x.manager.upItems += int64(items)
+}
+
 func (x *budgetTestFixture) releaseGlobal(cost int) {
-	producer := x.sessions[0]
-	producer.mu.Lock()
-	producer.releasePendingLocked(cost, 0)
-	producer.mu.Unlock()
+	x.releaseGlobalItems(cost, 0)
+}
+
+func (x *budgetTestFixture) releaseGlobalItems(cost, items int) {
+	x.manager.mu.Lock()
+	defer x.manager.mu.Unlock()
+	x.manager.changePendingBudgetLocked(-cost, -items, pendingUplink)
 }
 
 func (x *budgetTestFixture) openInput(t *testing.T, index int, data []byte) {
@@ -405,21 +414,13 @@ func TestBackendGlobalItemReleaseResumesInput(t *testing.T) {
 	_, limit := x.manager.pendingBudgetLimits(pendingBackendInput)
 	items := limit - int(x.manager.pendingItems)
 	x.manager.mu.Unlock()
-	producer := x.sessions[0]
-	producer.mu.Lock()
-	ok := producer.reservePendingLocked(items*queueItemCost, items, pendingControl)
-	producer.mu.Unlock()
-	if !ok {
-		t.Fatal("could not fill global item budget")
-	}
+	x.holdGlobal(items*queueItemCost, items)
 	x.owners[1].drain(t)
 	backend := <-x.opened
 	if backend.heldBytes != 0 {
 		t.Fatal("input ignored global item pressure")
 	}
-	producer.mu.Lock()
-	producer.releasePendingLocked(items*queueItemCost, items)
-	producer.mu.Unlock()
+	x.releaseGlobalItems(items*queueItemCost, items)
 	x.owners[1].next(t)
 	if backend.heldBytes != 1 {
 		t.Fatal("item credit release did not resume input")
@@ -434,8 +435,10 @@ func TestBackendGlobalCanceledNotificationTasksStayBounded(t *testing.T) {
 	x.owners[1].drain(t)
 	backend := <-x.opened
 	stream := x.sessions[1].streams[1].backend
-	_ = x.fillGlobal(t, pendingBackendInput)
+	filler := x.fillGlobal(t, pendingBackendInput)
 	const cost = 100 + queueItemCost
+	// The loop restores each released cost, and the end releases one more.
+	defer x.releaseGlobal(filler - cost)
 	var pending []gnet.Runnable
 	for range maxBackendBudgetWakeTasks {
 		if backend.options.InputBudget.Reserve(100, 1) {
@@ -451,12 +454,7 @@ func TestBackendGlobalCanceledNotificationTasksStayBounded(t *testing.T) {
 		// Retire this demand without executing its queued owner notification.
 		// A later independent demand must not allocate unlimited wake tasks.
 		x.manager.cancelBackendBudgetWait(stream)
-		x.sessions[0].mu.Lock()
-		ok := x.sessions[0].reservePendingLocked(cost, 0, pendingHandoff)
-		x.sessions[0].mu.Unlock()
-		if !ok {
-			t.Fatal("could not restore global pressure")
-		}
+		x.holdGlobal(cost, 0)
 	}
 	if backend.options.InputBudget.Reserve(100, 1) {
 		t.Fatal("full global budget accepted final reservation")

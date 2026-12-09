@@ -593,33 +593,31 @@ func (m *Manager) pendingBudgetLimits(class pendingClass) (int, int) {
 // of its share. Each direction leaves the other a quarter of the pool and at
 // least one maximum batch. See directionReserves for small configurations.
 func (m *Manager) directionBudgetLimits() (upBytes, upItems, downBytes, downItems int64) {
-	byteLimit, itemLimit := m.pendingBudgetLimits(pendingUplink)
-	upReserveBytes, downReserveBytes, upReserveItems, downReserveItems :=
-		directionReserves(m.limits, byteLimit, itemLimit, byteLimit/4, itemLimit/4)
-	return int64(byteLimit - upReserveBytes), int64(itemLimit - upReserveItems),
-		int64(byteLimit - downReserveBytes), int64(itemLimit - downReserveItems)
+	return globalDirectionLimits(m.limits, m.backendFactory != nil)
 }
 
-// pendingRoomLocked is what class can reserve now across all sessions. As in
-// Session.pendingRoomLocked, carrier input does not count downlink usage over
-// its limit, which the handoff and control reserves of all sessions hold.
+// pendingRoomLocked is what class can reserve now across all sessions, with
+// the rules of Session.pendingRoomLocked and the margins of all sessions.
 func (m *Manager) pendingRoomLocked(class pendingClass) (int64, int64) {
 	byteLimit, itemLimit := m.pendingBudgetLimits(class)
 	bytes, items := int64(byteLimit)-m.pendingBytes, int64(itemLimit)-m.pendingItems
 	upBytes, upItems, downBytes, downItems := m.directionBudgetLimits()
 	downUsedBytes, downUsedItems := m.pendingBytes-m.upBytes, m.pendingItems-m.upItems
 	switch class {
-	case pendingUplink:
-		bytes = min(upBytes-m.upBytes, int64(byteLimit)-m.upBytes-min(downUsedBytes, downBytes),
-			int64(m.limits.MaxPendingGlobal)-m.pendingBytes)
-		items = min(upItems-m.upItems, int64(itemLimit)-m.upItems-min(downUsedItems, downItems),
-			int64(m.limits.MaxPendingItemsGlobal)-m.pendingItems)
+	case pendingUplink, pendingBackendInput:
+		heldBytes, heldItems := downlinkExcessHeld(m.limits, m.backendFactory != nil,
+			int(downUsedBytes-downBytes), int(downUsedItems-downItems), m.limits.MaxSessions)
+		bytes = min(bytes+int64(heldBytes), int64(m.limits.MaxPendingGlobal)-m.pendingBytes)
+		items = min(items+int64(heldItems), int64(m.limits.MaxPendingItemsGlobal)-m.pendingItems)
+		if class == pendingUplink {
+			bytes, items = min(bytes, upBytes-m.upBytes), min(items, upItems-m.upItems)
+		}
 	case pendingDownlink:
 		bytes, items = min(bytes, downBytes-downUsedBytes), min(items, downItems-downUsedItems)
 	case pendingHandoff:
-		handoffBytes, handoffItems := m.handoffBudgetReserve()
-		bytes = min(bytes, downBytes+handoffBytes-downUsedBytes)
-		items = min(items, downItems+handoffItems-downUsedItems)
+		marginBytes, marginItems := m.handoffBudgetMargin()
+		bytes = min(bytes, downBytes+marginBytes-downUsedBytes)
+		items = min(items, downItems+marginItems-downUsedItems)
 	}
 	return bytes, items
 }
@@ -635,15 +633,15 @@ func (m *Manager) pendingCapacity(class pendingClass) (int64, int64) {
 	case pendingDownlink:
 		bytes, items = min(bytes, downBytes), min(items, downItems)
 	case pendingHandoff:
-		handoffBytes, handoffItems := m.handoffBudgetReserve()
-		bytes, items = min(bytes, downBytes+handoffBytes), min(items, downItems+handoffItems)
+		marginBytes, marginItems := m.handoffBudgetMargin()
+		bytes, items = min(bytes, downBytes+marginBytes), min(items, downItems+marginItems)
 	}
 	return bytes, items
 }
 
-// handoffBudgetReserve is the backend handoff reserve of all sessions.
-func (m *Manager) handoffBudgetReserve() (int64, int64) {
-	bytes, items := backendHandoffReserve(m.limits)
+// handoffBudgetMargin is the handoff margin of all sessions.
+func (m *Manager) handoffBudgetMargin() (int64, int64) {
+	bytes, items := handoffMargin(m.limits)
 	return int64(bytes) * int64(m.limits.MaxSessions), int64(items) * int64(m.limits.MaxSessions)
 }
 
