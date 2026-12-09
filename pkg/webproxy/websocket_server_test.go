@@ -1137,10 +1137,15 @@ func TestHTTPServerWebSocketWrongCarrierAndConfiguredOversize(t *testing.T) {
 	})
 }
 
+// A frame that the input budgets cannot admit waits like a blocked uplink and
+// closes with 1011 after the backpressure timeout.
 func TestHTTPServerWebSocketResourceExhaustionCloses1011(t *testing.T) {
 	application := newHTTPTestApplicationWithConfig(t, time.Second, func(config *ManagerConfig) {
 		config.Carrier = CarrierWebSocket
-	}, nil)
+	}, func(config *HTTPServerConfig) {
+		config.webSocketBackpressureTimeout = 100 * time.Millisecond
+		config.webSocketBackpressureRetry = 10 * time.Millisecond
+	})
 	created := createTestSession(t, application.manager, application.profiles[0])
 	client, response := dialWebSocketTest(t, application.address, webSocketProtocolPrefix+created.Token, "", nil)
 	if response.StatusCode != http.StatusSwitchingProtocols {
@@ -1159,6 +1164,59 @@ func TestHTTPServerWebSocketResourceExhaustionCloses1011(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectWebSocketCloseCode(t, client, ws.StatusInternalServerError, time.Second)
+}
+
+// A frame waits while another holder, such as another lane or a session
+// queue, owns the uplink budget, and is admitted after that holder releases it.
+func TestHTTPServerWebSocketExhaustedBudgetWaitsForRelease(t *testing.T) {
+	application := newHTTPTestApplicationWithConfig(t, time.Second, func(config *ManagerConfig) {
+		config.Carrier = CarrierWebSocket
+	}, func(config *HTTPServerConfig) {
+		config.webSocketBackpressureTimeout = 5 * time.Second
+		config.webSocketBackpressureRetry = 10 * time.Millisecond
+	})
+	created := createTestSession(t, application.manager, application.profiles[0])
+	client, response := dialWebSocketTest(t, application.address, webSocketProtocolPrefix+created.Token, "", nil)
+	if response.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade = %d", response.StatusCode)
+	}
+	defer client.close()
+	costLimit, _ := created.Session.uplinkPendingLimits()
+	fill := costLimit - queueItemCost
+	created.Session.mu.Lock()
+	reserved := created.Session.reservePendingLocked(fill, 0, pendingUplink)
+	created.Session.mu.Unlock()
+	if !reserved {
+		t.Fatal("failed to exhaust session uplink budget")
+	}
+	streamOpen := func() bool {
+		created.Session.mu.Lock()
+		defer created.Session.mu.Unlock()
+		return created.Session.streams[1] != nil
+	}
+	client.write(t, ws.OpBinary, true, testFrameBatch(t, Frame{Type: FrameOpen, StreamID: 1}))
+	// Several retries fail while the budget stays held.
+	time.Sleep(100 * time.Millisecond)
+	if streamOpen() {
+		t.Fatal("stream opened while the uplink budget was full")
+	}
+	created.Session.mu.Lock()
+	closed := created.Session.closed
+	if !closed {
+		created.Session.releasePendingLocked(fill, 0)
+	}
+	created.Session.mu.Unlock()
+	if closed {
+		t.Fatal("the session closed while the uplink budget was full")
+	}
+	eventually(t, 2*time.Second, streamOpen)
+	client.write(t, ws.OpBinary, true, testFrameBatch(t,
+		Frame{Type: FrameData, StreamID: 1, Payload: []byte("after release")}))
+	for _, frame := range readWebSocketUntilData(t, client, 1, 2*time.Second) {
+		if frame.Type == FrameData && frame.StreamID == 1 && string(frame.Payload) != "after release" {
+			t.Fatalf("echo = %q", frame.Payload)
+		}
+	}
 }
 
 func TestHTTPServerWebSocketLargeFrameYieldsEventLoop(t *testing.T) {

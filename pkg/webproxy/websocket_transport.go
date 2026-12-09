@@ -348,7 +348,10 @@ type webSocketConnection struct {
 	asyncWritePending   bool
 	uplinkPending       int
 	livenessExpired     bool
-	readPaused          bool // owner-only: the next frame waits for a pending uplink
+	readPaused          bool // owner-only: the next frame waits for input budget
+	budgetWaitSince     time.Time
+	budgetRetry         *time.Timer
+	budgetRetryID       uint64
 	controlInputBytes   int
 	controlOutputItems  int
 	current             *webSocketOutbound
@@ -506,6 +509,58 @@ func (w *webSocketConnection) pauseReadForUplink(connection gnet.Conn) bool {
 	}
 	w.readPaused = true
 	return true
+}
+
+// pauseReadForInput keeps a frame that the input budgets cannot admit. With a
+// pending uplink, its result retries the frame. Otherwise other lanes, other
+// sessions, or the session's own queues hold the budget and do not wake this
+// connection, so it retries like a blocked uplink: every backpressureRetry,
+// until backpressureTimeout after the first failure. Then, or without read
+// control, it returns false and the caller closes the connection.
+func (w *webSocketConnection) pauseReadForInput(connection gnet.Conn) bool {
+	if w.uplinkPending != 0 {
+		return w.pauseReadForUplink(connection)
+	}
+	now := time.Now()
+	if w.budgetWaitSince.IsZero() {
+		w.budgetWaitSince = now
+	} else if now.Sub(w.budgetWaitSince) >= w.backpressureTimeout {
+		return false
+	}
+	controller, ok := connection.(gnet.ReadController)
+	if !ok || controller.PauseRead() != nil {
+		return false
+	}
+	w.readPaused = true
+	w.stopBudgetRetry()
+	id := w.budgetRetryID
+	w.budgetRetry = time.AfterFunc(w.backpressureRetry, func() {
+		_ = connection.EventLoop().Execute(context.Background(), gnet.RunnableFunc(func(context.Context) error {
+			if w.phase == webSocketOpen && w.budgetRetryID == id {
+				// ResumeRead fails only for a closed connection.
+				_ = w.resumeRead(connection)
+			}
+			return nil
+		}))
+	})
+	return true
+}
+
+// clearBudgetWait ends a budget wait after the owner admits or rejects the
+// held frame for another reason.
+func (w *webSocketConnection) clearBudgetWait() {
+	if !w.budgetWaitSince.IsZero() {
+		w.budgetWaitSince = time.Time{}
+		w.stopBudgetRetry()
+	}
+}
+
+func (w *webSocketConnection) stopBudgetRetry() {
+	w.budgetRetryID++
+	if w.budgetRetry != nil {
+		w.budgetRetry.Stop()
+		w.budgetRetry = nil
+	}
 }
 
 // drainBeforeRead stops socket reads until the owner decodes the retained
@@ -799,6 +854,7 @@ func (w *webSocketConnection) beginClose(
 	w.phase = webSocketClosing
 	w.cancel()
 	w.stopHeartbeat()
+	w.stopBudgetRetry()
 	w.livenessID++
 	if w.liveness != nil {
 		w.liveness.Stop()
@@ -852,6 +908,7 @@ func (w *webSocketConnection) close() {
 		w.closed = true
 		w.cancel()
 		w.stopHeartbeat()
+		w.stopBudgetRetry()
 		w.livenessID++
 		if w.liveness != nil {
 			w.liveness.Stop()
@@ -1051,6 +1108,9 @@ uplinkResults:
 		peeked,
 		maxWebSocketPayloadBytesPerTraffic,
 	)
+	if !errors.Is(decodeErr, errWebSocketResource) {
+		transport.clearBudgetWait()
+	}
 	emittedControl := emitted && (message.typeID == webSocketMessagePing ||
 		message.typeID == webSocketMessagePong || message.typeID == webSocketMessageClose)
 	denseControlSuffix := emittedControl && transport.hasDenseControlSuffix(peeked[consumed:])
@@ -1080,7 +1140,7 @@ uplinkResults:
 		return action
 	}
 	if decodeErr != nil {
-		if !errors.Is(decodeErr, errWebSocketResource) || !transport.pauseReadForUplink(connection) {
+		if !errors.Is(decodeErr, errWebSocketResource) || !transport.pauseReadForInput(connection) {
 			code := ws.StatusProtocolError
 			switch {
 			case errors.Is(decodeErr, errWebSocketTooLarge):

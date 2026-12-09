@@ -1,6 +1,7 @@
 package webproxy
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
@@ -277,4 +278,88 @@ func TestHTTPServerWebSocketHeldUplinkBurstWithPong(t *testing.T) {
 	if err := <-writeErr; err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestWebSocketFullInputBudgetRetriesContinuationFrame checks that a
+// continuation frame that the input budget cannot admit waits for a pending
+// uplink and then completes its message unchanged.
+func TestWebSocketFullInputBudgetRetriesContinuationFrame(t *testing.T) {
+	f := newReadPauseFixture(t)
+	const whole = 40
+	message := readPauseTestMessage(t)
+	for range whole {
+		f.connection.input = append(f.connection.input, message...)
+	}
+	var frames []Frame
+	for stream := uint32(1); stream <= 16; stream++ {
+		frames = append(frames, Frame{Type: FrameData, StreamID: stream, Payload: bytes.Repeat([]byte{byte(stream)}, 32*1024)})
+	}
+	batch := testFrameBatch(t, frames...)
+	start := maskedClientFrame(t, ws.OpBinary, false, batch[:1024])
+	continuation := maskedClientFrame(t, ws.OpContinuation, true, batch[1024:])
+	f.connection.input = append(append(f.connection.input, start...), continuation...)
+
+	f.trafficUntil(t, func() bool { return f.connection.paused })
+	if !f.transport.decoder.fragmentedMessageOpen() || len(f.connection.input) != len(continuation) ||
+		len(f.transport.inbound) != whole {
+		t.Fatalf("pause: fragment open=%t, held %d bytes (continuation %d), queued %d",
+			f.transport.decoder.fragmentedMessageOpen(), len(f.connection.input), len(continuation), len(f.transport.inbound))
+	}
+
+	f.finishUplink()
+	f.trafficUntil(t, func() bool { return len(f.transport.inbound) == whole })
+	if len(f.connection.input) != 0 || f.connection.paused {
+		t.Fatalf("after retry: %d input bytes left, paused=%t", len(f.connection.input), f.connection.paused)
+	}
+	for range whole - 1 {
+		queued := <-f.transport.inbound
+		queued.reservation.Release()
+	}
+	last := <-f.transport.inbound
+	defer last.reservation.Release()
+	got := bytes.Clone(last.body)
+	for fragment := last.fragments; fragment != nil; fragment = fragment.next {
+		got = append(got, fragment.payload...)
+	}
+	if !bytes.Equal(got, batch) {
+		t.Fatalf("fragmented message changed across the retry: %d bytes, want %d", len(got), len(batch))
+	}
+}
+
+// TestHTTPServerWebSocketSessionCloseWhileReadPaused checks that a WebSocket
+// whose socket reads are paused still closes when its session closes.
+func TestHTTPServerWebSocketSessionCloseWhileReadPaused(t *testing.T) {
+	app := newHTTPTestApplicationWithConfig(t, time.Second, func(config *ManagerConfig) {
+		config.Carrier = CarrierWebSocket
+	}, nil)
+	created := createTestSession(t, app.manager, app.profiles[0])
+	created.Session.mu.Lock()
+	created.Session.carrierLanes[0].upActive = true
+	created.Session.mu.Unlock()
+	client, response := dialWebSocketTest(t, app.address, webSocketProtocolPrefix+created.Token, "", nil)
+	if response.StatusCode != 101 {
+		t.Fatalf("upgrade = %d", response.StatusCode)
+	}
+	defer client.close()
+
+	var frames []Frame
+	for stream := uint32(1); stream <= 4; stream++ {
+		frames = append(frames, Frame{Type: FrameData, StreamID: stream, Payload: make([]byte, 32*1024)})
+	}
+	frame := ws.MaskFrame(ws.NewFrame(ws.OpBinary, true, testFrameBatch(t, frames...)))
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		// 64 messages of 128 KiB exceed the input budget of the held uplink.
+		for range 64 {
+			if client.writeFrame(frame) != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(300 * time.Millisecond)
+	created.Session.Close()
+	expectWebSocketClosed(t, client, 2*time.Second)
+	client.close()
+	<-written
 }
