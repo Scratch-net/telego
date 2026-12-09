@@ -254,11 +254,12 @@ func (b *backendStream) queueBudget(input bool) BackendBudget {
 			if input {
 				b.inputCost -= cost
 				b.inputItems -= items
+				s.releaseUpPendingLocked(cost, items)
 			} else {
 				b.outputCost -= cost
 				b.outputItems -= items
+				s.releasePendingLocked(cost, items)
 			}
-			s.releasePendingLocked(cost, items)
 		},
 	}
 }
@@ -314,6 +315,9 @@ func (b *backendStream) pumpWrite(backend Backend) (bool, error) {
 
 func (b *backendStream) pumpRead(backend Backend) (bool, error) {
 	s := b.session
+	if source, ok := backend.(outputRetryBackend); ok {
+		source.retryOutput()
+	}
 	readable := RelayDataChunk
 	if source, ok := backend.(readableBackend); ok {
 		readable = source.ReadableBytes()

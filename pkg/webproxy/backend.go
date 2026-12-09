@@ -21,6 +21,13 @@ type readableBackend interface {
 	ReadableBytes() int
 }
 
+// A backend may also expose retryOutput on its owner loop. The pump calls it
+// before each read, after a release of session or global budget, so that a
+// backend that paused its source for output capacity tries again.
+type outputRetryBackend interface {
+	retryOutput()
+}
+
 // OwnerStopped is an optional backend lifecycle hook. HTTPServer invokes it
 // only after gnet.Run returns and all owner callbacks have stopped. Backends
 // use it to retire cleanup tasks that the owner accepted but never ran.

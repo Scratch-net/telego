@@ -474,18 +474,18 @@ func TestOwnerBackendDirectionalHandoffReserves(t *testing.T) {
 	finished := make(chan error, 1)
 	if err := session.owner.Execute(t.Context(), gnet.RunnableFunc(func(context.Context) error {
 		session.mu.Lock()
-		ordinaryLimit, _ := session.uplinkPendingLimits()
-		filler := ordinaryLimit - session.pendingCost
+		filler, _ := session.pendingRoomLocked(pendingUplink)
 		ok := session.reservePendingLocked(filler, 0, pendingUplink)
 		session.mu.Unlock()
 		if !ok {
 			finished <- errors.New("could not saturate ordinary uplink budget")
 			return nil
 		}
-		control, _, _ := pendingControlReserve(session.limits)
 		headroom, _ := backendHandoffReserve(session.limits)
-		globalLimit := session.limits.MaxPendingGlobal - (control+headroom)*session.limits.MaxSessions
-		globalFiller := globalLimit - int(app.manager.Capacity().PendingBytes)
+		app.manager.mu.Lock()
+		globalRoom, _ := app.manager.pendingRoomLocked(pendingUplink)
+		app.manager.mu.Unlock()
+		globalFiller := int(globalRoom)
 		if globalFiller > 0 && !app.manager.changePendingBudget(globalFiller, 0, pendingUplink) {
 			finished <- errors.New("could not saturate global ordinary budget")
 			return nil
@@ -505,7 +505,7 @@ func TestOwnerBackendDirectionalHandoffReserves(t *testing.T) {
 		if ok {
 			session.releasePendingQuietLocked(downCost, 1)
 		}
-		session.releasePendingQuietLocked(filler, 0)
+		session.releaseUpPendingQuietLocked(filler, 0)
 		session.mu.Unlock()
 		backend.options.InputBudget.Release(input, 1)
 		if globalFiller > 0 {

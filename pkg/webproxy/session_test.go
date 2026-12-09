@@ -789,3 +789,76 @@ func assertSingleFrameType(t *testing.T, body []byte, frameType FrameType, strea
 		t.Fatalf("frame batch = %#v, %v; want %d stream %d", frames, err, frameType, streamID)
 	}
 }
+
+// TestSessionDirectionLimitsKeepRoomForEachDirection checks that carrier
+// input at its limit leaves the downlink one batch reserve, and the downlink
+// at its limit leaves carrier input one batch reserve.
+func TestSessionDirectionLimitsKeepRoomForEachDirection(t *testing.T) {
+	profiles := testProfiles(t)
+	manager := testManager(t, profiles, nil, nil)
+	session := createTestSession(t, manager, profiles[0]).Session
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	reserveCost, reserveItems, _ := pendingUplinkReserve(session.limits)
+
+	upCost, upItems := session.pendingRoomLocked(pendingUplink)
+	if !session.reservePendingLocked(upCost, upItems, pendingUplink) {
+		t.Fatal("cannot fill carrier input")
+	}
+	if session.reservePendingLocked(1, 0, pendingUplink) {
+		t.Fatal("carrier input exceeded its direction limit")
+	}
+	if cost, items := session.pendingRoomLocked(pendingDownlink); cost < reserveCost || items < reserveItems {
+		t.Fatalf("downlink room %d/%d, want at least %d/%d", cost, items, reserveCost, reserveItems)
+	}
+	if !session.reservePendingLocked(reserveCost, reserveItems, pendingDownlink) {
+		t.Fatal("full carrier input blocked the downlink reserve")
+	}
+	session.releasePendingLocked(reserveCost, reserveItems)
+	session.releaseUpPendingLocked(upCost, upItems)
+
+	downCost, downItems := session.pendingRoomLocked(pendingDownlink)
+	if !session.reservePendingLocked(downCost, downItems, pendingDownlink) {
+		t.Fatal("cannot fill the downlink")
+	}
+	if cost, items := session.pendingRoomLocked(pendingUplink); cost < reserveCost || items < reserveItems {
+		t.Fatalf("carrier input room %d/%d, want at least %d/%d", cost, items, reserveCost, reserveItems)
+	}
+	if !session.reservePendingLocked(reserveCost, reserveItems, pendingUplink) {
+		t.Fatal("full downlink blocked the carrier input reserve")
+	}
+	session.releaseUpPendingLocked(reserveCost, reserveItems)
+	session.releasePendingLocked(downCost, downItems)
+	if session.pendingCost != 0 || session.pendingItems != 0 || session.upCost != 0 || session.upItems != 0 {
+		t.Fatalf("released budget: pending %d/%d, uplink %d/%d", session.pendingCost, session.pendingItems, session.upCost, session.upItems)
+	}
+}
+
+// TestManagerDirectionLimitsKeepRoomForEachDirection checks the same across
+// sessions: each direction leaves the other a quarter of the global pool.
+func TestManagerDirectionLimitsKeepRoomForEachDirection(t *testing.T) {
+	manager := testManager(t, testProfiles(t), nil, nil)
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	byteLimit, itemLimit := manager.pendingBudgetLimits(pendingUplink)
+	for _, direction := range []struct{ fill, other pendingClass }{
+		{fill: pendingUplink, other: pendingDownlink},
+		{fill: pendingDownlink, other: pendingUplink},
+	} {
+		bytes, items := manager.pendingRoomLocked(direction.fill)
+		if !manager.changePendingBudgetLocked(int(bytes), int(items), direction.fill) {
+			t.Fatalf("cannot fill class %d", direction.fill)
+		}
+		if manager.changePendingBudgetLocked(1, 0, direction.fill) {
+			t.Fatalf("class %d exceeded its direction limit", direction.fill)
+		}
+		otherBytes, otherItems := manager.pendingRoomLocked(direction.other)
+		if otherBytes < int64(byteLimit/4) || otherItems < int64(itemLimit/4) {
+			t.Fatalf("class %d room %d/%d, want at least a quarter of %d/%d", direction.other, otherBytes, otherItems, byteLimit, itemLimit)
+		}
+		manager.changePendingBudgetLocked(-int(bytes), -int(items), direction.fill)
+	}
+	if manager.pendingBytes != 0 || manager.pendingItems != 0 || manager.upBytes != 0 || manager.upItems != 0 {
+		t.Fatalf("released budget: pending %d/%d, uplink %d/%d", manager.pendingBytes, manager.pendingItems, manager.upBytes, manager.upItems)
+	}
+}

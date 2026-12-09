@@ -11,8 +11,10 @@ import (
 )
 
 const (
-	maxWebSocketMessageBytes           = maxCarrierBatchBytes
-	maxWebSocketFramesPerDecode        = 16
+	maxWebSocketMessageBytes = maxCarrierBatchBytes
+	// Each decode callback handles at most this many frames, so small
+	// fragments decode in bounded steps between other connections.
+	maxWebSocketFramesPerDecode        = 256
 	maxWebSocketPayloadBytesPerTraffic = 64 * 1024
 )
 
@@ -48,7 +50,9 @@ type webSocketFragment struct {
 
 var webSocketFragmentBytes = int(unsafe.Sizeof(webSocketFragment{}))
 
-type webSocketPayloadReserver func(size int) bool
+// webSocketPayloadReserver charges a data frame. final reports whether the
+// frame ends its message, which a message's first frame alone cannot show.
+type webSocketPayloadReserver func(size int, final bool) bool
 
 type webSocketDecodeLimit uint8
 
@@ -74,12 +78,16 @@ type webSocketPendingFrame struct {
 // decoder-owned storage. It never retains input, which lets callers pass a
 // gnet-owned Peek buffer safely.
 type webSocketDecoder struct {
-	state           ws.State
-	firstPayload    []byte
-	firstFragment   *webSocketFragment
-	lastFragment    *webSocketFragment
-	messageBytes    int
-	messageOwned    int
+	state         ws.State
+	firstPayload  []byte
+	firstFragment *webSocketFragment
+	lastFragment  *webSocketFragment
+	messageBytes  int
+	messageOwned  int
+	messageFrames int
+	// deferControl stops a window before a control frame. The transport sets
+	// it while uplink messages are pending.
+	deferControl    bool
 	pending         *webSocketPendingFrame
 	maxMessageBytes int
 	reservePayload  webSocketPayloadReserver
@@ -135,6 +143,9 @@ func (d *webSocketDecoder) decodeWindow(
 				return consumed, work, message, false, decodeErr
 			}
 			if !complete {
+				return consumed, work, message, false, nil
+			}
+			if d.deferControl && header.OpCode.IsControl() {
 				return consumed, work, message, false, nil
 			}
 			if prepareErr := d.prepareFrame(header); prepareErr != nil {
@@ -224,6 +235,12 @@ func (d *webSocketDecoder) prepareFrame(header ws.Header) error {
 	if !header.OpCode.IsControl() && header.Length > int64(d.maxMessageBytes-d.messageBytes) {
 		return errWebSocketTooLarge
 	}
+	// A message has at most as many fragments as a batch has frames. This
+	// bounds the fragment records of a message and every flood of empty
+	// fragments. Chromium sends a 2 MiB message in about 20 to 30 fragments.
+	if !header.OpCode.IsControl() && d.messageFrames == MaxBatchFrames {
+		return errWebSocketTooLarge
+	}
 
 	length := int(header.Length)
 	if header.OpCode.IsControl() {
@@ -241,10 +258,11 @@ func (d *webSocketDecoder) prepareFrame(header ws.Header) error {
 	// Each data frame costs at least one fragment record, so frames without
 	// payload also count against the decoder-owned limit.
 	owned := d.messageOwned + length + max(nodes, 1)*webSocketFragmentBytes
-	if !d.reservePayload(owned) {
+	if !d.reservePayload(owned, header.Fin) {
 		return errWebSocketResource
 	}
 	d.messageOwned = owned
+	d.messageFrames++
 	d.pending = &webSocketPendingFrame{header: header, data: true}
 	return nil
 }
@@ -258,6 +276,7 @@ func (d *webSocketDecoder) Reset() {
 	d.lastFragment = nil
 	d.messageBytes = 0
 	d.messageOwned = 0
+	d.messageFrames = 0
 	d.pending = nil
 	d.closed = true
 }
@@ -383,6 +402,7 @@ func (d *webSocketDecoder) completeBinaryMessage() webSocketMessage {
 	d.lastFragment = nil
 	d.messageBytes = 0
 	d.messageOwned = 0
+	d.messageFrames = 0
 	return message
 }
 

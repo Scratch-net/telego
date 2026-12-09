@@ -149,3 +149,66 @@ func TestSocketBackendReservesBeforeRetainingInput(t *testing.T) {
 		t.Fatal("rejected input copied into retained queue")
 	}
 }
+
+type pausingCapacityConn struct {
+	capacityRingConn
+	pauses, resumes int
+}
+
+func (c *pausingCapacityConn) PauseRead() error  { c.pauses++; return nil }
+func (c *pausingCapacityConn) ResumeRead() error { c.resumes++; return nil }
+
+// TestSocketBackendPausesForOutputCapacity checks that a backend read waits
+// in gnet's input buffer while output budget or local capacity is missing,
+// instead of closing the stream.
+func TestSocketBackendPausesForOutputCapacity(t *testing.T) {
+	conn := &pausingCapacityConn{}
+	t.Cleanup(conn.input.Done)
+	allow, charged := false, 0
+	backend := &socketBackend{conn: conn, options: BackendOpenOptions{
+		MaxOutputBytes: 100, MaxOutputItems: 2,
+		OutputBudget: BackendBudget{
+			Reserve: func(n, _ int) bool {
+				if allow {
+					charged += n
+				}
+				return allow
+			},
+			Release: func(n, _ int) { charged -= n },
+		},
+	}}
+	_, _ = conn.input.Write(make([]byte, 33))
+	if backend.onTraffic(conn) != gnet.None || conn.pauses != 1 || conn.input.Buffered() != 33 {
+		t.Fatal("missing output budget did not pause the retained read")
+	}
+	// A pump without capacity resumes; gnet retries the read, which pauses again.
+	backend.retryOutput()
+	if conn.resumes != 1 || backend.onTraffic(conn) != gnet.None || conn.pauses != 2 {
+		t.Fatal("retry without capacity did not pause again")
+	}
+	allow = true
+	backend.retryOutput()
+	if backend.onTraffic(conn) != gnet.None || backend.outputBytes != 33 || charged != 33 || conn.input.Buffered() != 0 {
+		t.Fatalf("released budget: output=%d charged=%d retained=%d", backend.outputBytes, charged, conn.input.Buffered())
+	}
+	// Missing local capacity pauses until TryRead frees it.
+	_, _ = conn.input.Write(make([]byte, 80))
+	if backend.onTraffic(conn) != gnet.None || conn.pauses != 3 || conn.input.Buffered() != 80 {
+		t.Fatal("missing local capacity did not pause the retained read")
+	}
+	if n, err := backend.TryRead(make([]byte, 33)); n != 33 || err != nil {
+		t.Fatalf("read = %d, %v", n, err)
+	}
+	backend.retryOutput()
+	if backend.onTraffic(conn) != gnet.None || backend.outputBytes != 80 {
+		t.Fatalf("freed local capacity: output=%d", backend.outputBytes)
+	}
+	if n, err := backend.TryRead(make([]byte, 80)); n != 80 || err != nil {
+		t.Fatalf("read = %d, %v", n, err)
+	}
+	// A read that exceeds all output capacity can never fit.
+	_, _ = conn.input.Write(make([]byte, 101))
+	if backend.onTraffic(conn) != gnet.Close {
+		t.Fatal("oversized read did not close")
+	}
+}

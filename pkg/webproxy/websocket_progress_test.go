@@ -32,7 +32,7 @@ func TestWebSocketQueuedInputsKeepApplicationAndCoalescingProgress(t *testing.T)
 			t.Fatal(err)
 		}
 		t.Cleanup(socket.cancel)
-		owner, ok := newWebSocketOwnedInput(session, socket.inboundBudget, len(body)+webSocketFragmentBytes)
+		owner, ok := newWebSocketOwnedInput(session, socket.inboundBudget, len(body)+webSocketFragmentBytes, 0)
 		if !ok {
 			t.Fatal("cannot admit queued input")
 		}
@@ -131,7 +131,7 @@ func TestWebSocketMalformedInputReleasesPrepaidOwnership(t *testing.T) {
 	}
 	defer socket.cancel()
 	body := testFrameBatch(t, Frame{Type: FramePong})[:FrameHeaderSize-1]
-	owner, ok := newWebSocketOwnedInput(session, socket.inboundBudget, len(body))
+	owner, ok := newWebSocketOwnedInput(session, socket.inboundBudget, len(body), 0)
 	if !ok {
 		t.Fatal("cannot reserve malformed input")
 	}

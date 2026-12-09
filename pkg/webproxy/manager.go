@@ -117,6 +117,8 @@ type Manager struct {
 	dials                   int
 	pendingBytes            int64
 	pendingItems            int64
+	upBytes                 int64 // uplink share of pendingBytes
+	upItems                 int64 // uplink share of pendingItems
 	httpUpDiscards          int
 	httpUpDiscardLimit      int
 	httpUpDiscardPerSession int
@@ -603,18 +605,69 @@ func (m *Manager) pendingBudgetLimits(class pendingClass) (int, int) {
 	return byteLimit, itemLimit
 }
 
+// directionBudgetLimits returns the most that carrier input may hold of the
+// uplink share across all sessions, and the most that the downlink may hold
+// of its share. Each direction leaves the other a quarter of the pool, but
+// never so much that an otherwise empty pool cannot admit one maximum
+// uplink message.
+func (m *Manager) directionBudgetLimits() (upBytes, upItems, downBytes, downItems int64) {
+	byteLimit, itemLimit := m.pendingBudgetLimits(pendingUplink)
+	batchBytes, batchItems := maxUplinkBatchCharges(m.limits)
+	bytes := int64(byteLimit - min(byteLimit/4, max(0, byteLimit-batchBytes)))
+	items := int64(itemLimit - min(itemLimit/4, max(0, itemLimit-batchItems)))
+	return bytes, items, bytes, items
+}
+
+// pendingRoomLocked is what class can reserve now across all sessions.
+func (m *Manager) pendingRoomLocked(class pendingClass) (int64, int64) {
+	byteLimit, itemLimit := m.pendingBudgetLimits(class)
+	bytes, items := int64(byteLimit)-m.pendingBytes, int64(itemLimit)-m.pendingItems
+	upBytes, upItems, downBytes, downItems := m.directionBudgetLimits()
+	switch class {
+	case pendingUplink:
+		bytes, items = min(bytes, upBytes-m.upBytes), min(items, upItems-m.upItems)
+	case pendingDownlink:
+		bytes = min(bytes, downBytes-(m.pendingBytes-m.upBytes))
+		items = min(items, downItems-(m.pendingItems-m.upItems))
+	}
+	return bytes, items
+}
+
+// pendingCapacity is the most that class can ever hold in an empty pool.
+func (m *Manager) pendingCapacity(class pendingClass) (int64, int64) {
+	byteLimit, itemLimit := m.pendingBudgetLimits(class)
+	bytes, items := int64(byteLimit), int64(itemLimit)
+	upBytes, upItems, downBytes, downItems := m.directionBudgetLimits()
+	switch class {
+	case pendingUplink:
+		bytes, items = min(bytes, upBytes), min(items, upItems)
+	case pendingDownlink:
+		bytes, items = min(bytes, downBytes), min(items, downItems)
+	}
+	return bytes, items
+}
+
+func (m *Manager) fitsPendingLocked(class pendingClass, bytes, items int64) bool {
+	roomBytes, roomItems := m.pendingRoomLocked(class)
+	return bytes <= roomBytes && items <= roomItems
+}
+
+// changePendingBudgetLocked applies a reservation or release. A release
+// passes pendingUplink for an uplink charge and another class otherwise.
 func (m *Manager) changePendingBudgetLocked(byteDelta, itemDelta int, class pendingClass) bool {
 	if byteDelta > 0 || itemDelta > 0 {
-		byteLimit, itemLimit := m.pendingBudgetLimits(class)
-		if byteDelta < 0 || itemDelta < 0 ||
-			int64(byteDelta) > int64(byteLimit)-m.pendingBytes ||
-			int64(itemDelta) > int64(itemLimit)-m.pendingItems {
+		if byteDelta < 0 || itemDelta < 0 || !m.fitsPendingLocked(class, int64(byteDelta), int64(itemDelta)) {
 			return false
 		}
 	}
 	m.pendingBytes += int64(byteDelta)
 	m.pendingItems += int64(itemDelta)
-	if m.pendingBytes < 0 || m.pendingItems < 0 {
+	if isUplinkPendingClass(class) {
+		m.upBytes += int64(byteDelta)
+		m.upItems += int64(itemDelta)
+	}
+	if m.pendingBytes < 0 || m.pendingItems < 0 || m.upBytes < 0 || m.upItems < 0 ||
+		m.upBytes > m.pendingBytes || m.upItems > m.pendingItems {
 		panic("negative WEB global pending budget")
 	}
 	if byteDelta < 0 || itemDelta < 0 {

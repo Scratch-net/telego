@@ -1170,14 +1170,7 @@ func TestHTTPServerWebSocketResourceExhaustionCloses1011(t *testing.T) {
 		t.Fatalf("upgrade = %d", response.StatusCode)
 	}
 	defer client.close()
-	costLimit, _ := created.Session.uplinkPendingLimits()
-	fill := costLimit - queueItemCost
-	created.Session.mu.Lock()
-	reserved := created.Session.reservePendingLocked(fill, 0, pendingUplink)
-	created.Session.mu.Unlock()
-	if !reserved {
-		t.Fatal("failed to exhaust session uplink budget")
-	}
+	fillUplinkBudget(t, created.Session)
 	started := time.Now()
 	if _, err := client.connection.Write(maskedClientHeader(t, ws.OpBinary, true, 1)); err != nil {
 		t.Fatal(err)
@@ -1203,14 +1196,7 @@ func TestHTTPServerWebSocketExhaustedBudgetWaitsForRelease(t *testing.T) {
 		t.Fatalf("upgrade = %d", response.StatusCode)
 	}
 	defer client.close()
-	costLimit, _ := created.Session.uplinkPendingLimits()
-	fill := costLimit - queueItemCost
-	created.Session.mu.Lock()
-	reserved := created.Session.reservePendingLocked(fill, 0, pendingUplink)
-	created.Session.mu.Unlock()
-	if !reserved {
-		t.Fatal("failed to exhaust session uplink budget")
-	}
+	release := fillUplinkBudget(t, created.Session)
 	streamOpen := func() bool {
 		created.Session.mu.Lock()
 		defer created.Session.mu.Unlock()
@@ -1224,13 +1210,11 @@ func TestHTTPServerWebSocketExhaustedBudgetWaitsForRelease(t *testing.T) {
 	}
 	created.Session.mu.Lock()
 	closed := created.Session.closed
-	if !closed {
-		created.Session.releasePendingLocked(fill, 0)
-	}
 	created.Session.mu.Unlock()
 	if closed {
 		t.Fatal("the session closed while the uplink budget was full")
 	}
+	release()
 	eventually(t, 2*time.Second, streamOpen)
 	client.write(t, ws.OpBinary, true, testFrameBatch(t,
 		Frame{Type: FrameData, StreamID: 1, Payload: []byte("after release")}))
@@ -1352,22 +1336,13 @@ func TestWebSocketDecoderReservationRejectsExhaustedLiveBudgets(t *testing.T) {
 			transport.cancel()
 		})
 		baseline := manager.Capacity()
-		costLimit, _ := session.uplinkPendingLimits()
-		fill := costLimit - queueItemCost
-		session.mu.Lock()
-		reserved := session.reservePendingLocked(fill, 0, pendingUplink)
-		session.mu.Unlock()
-		if !reserved {
-			t.Fatal("failed to exhaust session uplink budget")
-		}
+		release := fillUplinkBudget(t, session)
 		afterFill := manager.Capacity()
 		assertWebSocketHeaderReservationRejected(t, transport)
 		if got := manager.Capacity(); got.PendingBytes != afterFill.PendingBytes || got.PendingItems != afterFill.PendingItems {
 			t.Fatalf("failed decode changed capacity: got %#v, want %#v", got, afterFill)
 		}
-		session.mu.Lock()
-		session.releasePendingLocked(fill, 0)
-		session.mu.Unlock()
+		release()
 		if got := manager.Capacity(); got.PendingBytes != baseline.PendingBytes || got.PendingItems != baseline.PendingItems {
 			t.Fatalf("released capacity = %#v, want %#v", got, baseline)
 		}
@@ -1387,16 +1362,10 @@ func TestWebSocketDecoderReservationRejectsExhaustedLiveBudgets(t *testing.T) {
 			transport.cancel()
 		})
 		baseline := manager.Capacity()
-		reserveBytes, _, ok := pendingControlReserve(manager.limits)
-		if !ok {
-			t.Fatal("invalid control reserve")
-		}
-		reserveBytes, ok = checkedMulInt(reserveBytes, manager.limits.MaxSessions)
-		if !ok {
-			t.Fatal("control reserve overflow")
-		}
-		byteLimit := manager.limits.MaxPendingGlobal - reserveBytes
-		fill := byteLimit - queueItemCost
+		manager.mu.Lock()
+		room, _ := manager.pendingRoomLocked(pendingUplink)
+		manager.mu.Unlock()
+		fill := int(room) - queueItemCost
 		if !manager.changePendingBudget(fill, 0, pendingUplink) {
 			t.Fatal("failed to exhaust global uplink budget")
 		}
@@ -1454,11 +1423,11 @@ func TestWebSocketLaneLocalInputBudgetAndSiblingCapacity(t *testing.T) {
 	created := createTestSession(t, application.manager, application.profiles[0])
 	messageLimit := min(created.Session.limits.MaxBodyBytes, maxWebSocketMessageBytes)
 	local := &webSocketInboundBudget{maxBytes: 3 * messageLimit, maxItems: 1}
-	firstReservation, ok := newWebSocketOwnedInput(created.Session, local, messageLimit)
+	firstReservation, ok := newWebSocketOwnedInput(created.Session, local, messageLimit, 0)
 	if !ok {
 		t.Fatal("first lane-local reservation failed")
 	}
-	if _, ok := newWebSocketOwnedInput(created.Session, local, 1); ok {
+	if _, ok := newWebSocketOwnedInput(created.Session, local, 1, 0); ok {
 		t.Fatal("lane-local budget accepted a second input item")
 	}
 	if !firstReservation.resize(2*messageLimit) || firstReservation.resize(2*messageLimit+1) {
@@ -1817,6 +1786,15 @@ func (c *webSocketTestClient) writeFrame(frame ws.Frame) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	return ws.WriteFrame(c.connection, frame)
+}
+
+// writeRawErr writes payload under the frame lock and reports the error, for
+// goroutines other than the test goroutine.
+func (c *webSocketTestClient) writeRawErr(payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_, err := c.connection.Write(payload)
+	return err
 }
 
 func (c *webSocketTestClient) writeRaw(t *testing.T, payload []byte) {

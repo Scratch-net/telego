@@ -75,7 +75,7 @@ func TestWebSocketPendingUplinkBoundsUnreadControlInput(t *testing.T) {
 		{name: "close", opcode: ws.OpClose},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			decoder, err := newWebSocketDecoder(maxWebSocketMessageBytes, func(int) bool { return true })
+			decoder, err := newWebSocketDecoder(maxWebSocketMessageBytes, func(int, bool) bool { return true })
 			if err != nil {
 				t.Fatal(err)
 			}

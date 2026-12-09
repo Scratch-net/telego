@@ -40,25 +40,11 @@ func maximumHTTPProgressBody(t *testing.T) []byte {
 	return bytes.Repeat(frame, MaxBatchFrames)
 }
 
-// Another session consumes every unreserved global byte and item. This makes
-// a missing predecessor rely entirely on its already-owned progress capacity.
-func fillHTTPProgressBudget(t *testing.T, manager *Manager, profile Profile) {
+// Other sessions consume all global carrier input room. This makes a missing
+// predecessor rely entirely on its already-owned progress capacity.
+func fillHTTPProgressBudget(t *testing.T, manager *Manager, _ Profile) {
 	t.Helper()
-	filler := createTestSession(t, manager, profile).Session
-	byteLimit, itemLimit := manager.pendingBudgetLimits(pendingUplink)
-	capacity := manager.Capacity()
-	cost, items := byteLimit-int(capacity.PendingBytes), itemLimit-int(capacity.PendingItems)
-	filler.mu.Lock()
-	ok := filler.reservePendingLocked(cost, items, pendingUplink)
-	filler.mu.Unlock()
-	if !ok {
-		t.Fatalf("cannot fill global remainder: bytes=%d items=%d", cost, items)
-	}
-	t.Cleanup(func() {
-		filler.mu.Lock()
-		filler.releasePendingLocked(cost, items)
-		filler.mu.Unlock()
-	})
+	fillGlobalUplinkBudget(t, manager)
 }
 
 func httpProgressManager(t *testing.T) (*Manager, []Profile) {

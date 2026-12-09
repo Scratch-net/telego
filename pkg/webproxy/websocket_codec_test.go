@@ -51,7 +51,7 @@ func TestWebSocketDecoderLengthBoundariesAndMasking(t *testing.T) {
 func TestWebSocketDecoderConfiguredMessageLimit(t *testing.T) {
 	const limit = 32
 	for _, invalid := range []int{-1, 0, maxWebSocketMessageBytes + 1} {
-		if _, err := newWebSocketDecoder(invalid, func(int) bool { return true }); !errors.Is(err, errInvalidWebSocketMessageLimit) {
+		if _, err := newWebSocketDecoder(invalid, func(int, bool) bool { return true }); !errors.Is(err, errInvalidWebSocketMessageLimit) {
 			t.Fatalf("newWebSocketDecoder(%d) = %v", invalid, err)
 		}
 	}
@@ -90,7 +90,7 @@ func TestWebSocketDecoderConfiguredMessageLimit(t *testing.T) {
 func TestWebSocketDecoderReservesBeforePayloadAllocation(t *testing.T) {
 	const announced = 1024
 	requests := make([]int, 0, 1)
-	decoder, err := newWebSocketDecoder(maxWebSocketMessageBytes, func(size int) bool {
+	decoder, err := newWebSocketDecoder(maxWebSocketMessageBytes, func(size int, _ bool) bool {
 		requests = append(requests, size)
 		return false
 	})
@@ -116,7 +116,7 @@ func TestWebSocketDecoderReservesBeforePayloadAllocation(t *testing.T) {
 
 func TestWebSocketDecoderHeaderOnlyDoesNotAllocateAnnouncedPayload(t *testing.T) {
 	requests := make([]int, 0, 1)
-	decoder, err := newWebSocketDecoder(maxWebSocketMessageBytes, func(size int) bool {
+	decoder, err := newWebSocketDecoder(maxWebSocketMessageBytes, func(size int, _ bool) bool {
 		requests = append(requests, size)
 		return true
 	})
@@ -391,7 +391,7 @@ func webSocketTestPayload(message webSocketMessage) []byte {
 
 func testWebSocketDecoder(t testing.TB, maxMessageBytes int) *webSocketDecoder {
 	t.Helper()
-	decoder, err := newWebSocketDecoder(maxMessageBytes, func(int) bool { return true })
+	decoder, err := newWebSocketDecoder(maxMessageBytes, func(int, bool) bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,4 +433,36 @@ func serverFrame(t testing.TB, opcode ws.OpCode, final bool, payload []byte) []b
 
 func stringSize(size int) string {
 	return strconv.Itoa(size)
+}
+
+// TestWebSocketDecoderLimitsFragmentsPerMessage checks that a message has at
+// most MaxBatchFrames fragments.
+func TestWebSocketDecoderLimitsFragmentsPerMessage(t *testing.T) {
+	decoder := testWebSocketDecoder(t, maxWebSocketMessageBytes)
+	empty := maskedClientFrame(t, ws.OpContinuation, false, nil)
+	decodeAll := func(input []byte) (bool, error) {
+		for len(input) != 0 {
+			consumed, _, _, emitted, err := decoder.DecodeBounded(input, maxWebSocketPayloadBytesPerTraffic)
+			if err != nil || emitted {
+				return emitted, err
+			}
+			input = input[consumed:]
+		}
+		return false, nil
+	}
+	whole := maskedClientFrame(t, ws.OpBinary, false, []byte("x"))
+	for range MaxBatchFrames - 2 {
+		whole = append(whole, empty...)
+	}
+	whole = append(whole, maskedClientFrame(t, ws.OpContinuation, true, nil)...)
+	if emitted, err := decodeAll(whole); !emitted || err != nil {
+		t.Fatalf("message of MaxBatchFrames fragments: emitted=%t err=%v", emitted, err)
+	}
+	flood := maskedClientFrame(t, ws.OpBinary, false, []byte("x"))
+	for range MaxBatchFrames {
+		flood = append(flood, empty...)
+	}
+	if _, err := decodeAll(flood); !errors.Is(err, errWebSocketTooLarge) {
+		t.Fatalf("fragment %d: %v, want errWebSocketTooLarge", MaxBatchFrames+1, err)
+	}
 }

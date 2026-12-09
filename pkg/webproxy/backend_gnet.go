@@ -74,6 +74,7 @@ type socketBackend struct {
 	inputItems, outputItems int
 	outputCost              int
 	outputHead, outputTail  *socketOutputChunk
+	outputPaused            bool // owner-only: reads wait for output capacity
 	cancelDial              func() bool
 	openOnce                sync.Once
 	closeOnce               sync.Once
@@ -125,15 +126,17 @@ func (b *socketBackend) onTraffic(c gnet.Conn) gnet.Action {
 		return gnet.Close
 	}
 	inbound := c.InboundBuffered()
-	if inbound > b.options.MaxOutputBytes-b.outputCost {
+	if inbound > b.options.MaxOutputBytes {
+		// One read that exceeds all output capacity can never fit.
 		return gnet.Close
 	}
 	if inbound > 0 {
-		if b.options.MaxOutputItems > 0 && b.outputItems >= b.options.MaxOutputItems {
-			return gnet.Close
-		}
-		if !reserveBackendBudget(b.options.OutputBudget, inbound, 1) {
-			return gnet.Close
+		if inbound > b.options.MaxOutputBytes-b.outputCost ||
+			b.options.MaxOutputItems > 0 && b.outputItems >= b.options.MaxOutputItems ||
+			!reserveBackendBudget(b.options.OutputBudget, inbound, 1) {
+			// The carrier drains this output: TryRead frees local capacity,
+			// and each budget release pumps this stream. Read again then.
+			return b.pauseOutput(c)
 		}
 		// Consume the complete owner read. Leaving a suffix in gnet would let
 		// its pooled ring retain capacity that unread-byte counts cannot show.
@@ -156,6 +159,27 @@ func (b *socketBackend) onTraffic(c gnet.Conn) gnet.Action {
 	}
 	b.notify()
 	return gnet.None
+}
+
+// pauseOutput stops socket reads and keeps the read in gnet's input buffer.
+func (b *socketBackend) pauseOutput(c gnet.Conn) gnet.Action {
+	controller, ok := c.(gnet.ReadController)
+	if !ok || controller.PauseRead() != nil {
+		return gnet.Close
+	}
+	b.outputPaused = true
+	return gnet.None
+}
+
+// retryOutput resumes paused socket reads on each pump. gnet first retries
+// the retained read, which pauses again while capacity is still missing.
+func (b *socketBackend) retryOutput() {
+	if !b.outputPaused || b.closed || b.conn == nil {
+		return
+	}
+	b.outputPaused = false
+	// ResumeRead fails only for a closed connection.
+	_ = b.conn.(gnet.ReadController).ResumeRead()
 }
 
 func (b *socketBackend) TryWrite(data []byte) (int, error) {

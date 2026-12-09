@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -511,14 +513,15 @@ func TestWebSocketFrameOverOwnedLimitClosesAtOnce(t *testing.T) {
 	}
 }
 
-// fillUplinkBudget reserves the session uplink budget, as other lanes or the
-// session's queues can, and returns the release.
+// fillUplinkBudget reserves all but queueItemCost of the carrier input room
+// of session, as other lanes or the session's queues can, and returns the
+// release. It reads the room and reserves under one lock.
 func fillUplinkBudget(t *testing.T, session *Session) func() {
 	t.Helper()
-	costLimit, _ := session.uplinkPendingLimits()
-	fill := costLimit - queueItemCost
 	session.mu.Lock()
-	reserved := session.reservePendingLocked(fill, 0, pendingUplink)
+	room, _ := session.pendingRoomLocked(pendingUplink)
+	fill := room - queueItemCost
+	reserved := fill > 0 && session.reservePendingLocked(fill, 0, pendingUplink)
 	session.mu.Unlock()
 	if !reserved {
 		t.Fatal("failed to exhaust session uplink budget")
@@ -527,9 +530,23 @@ func fillUplinkBudget(t *testing.T, session *Session) func() {
 		session.mu.Lock()
 		defer session.mu.Unlock()
 		if !session.closed {
-			session.releasePendingLocked(fill, 0)
+			session.releaseUpPendingLocked(fill, 0)
 		}
 	}
+}
+
+// fillGlobalUplinkBudget reserves all carrier input room of the manager, as
+// other sessions can, until the test ends.
+func fillGlobalUplinkBudget(t *testing.T, manager *Manager) {
+	t.Helper()
+	manager.mu.Lock()
+	bytes, items := manager.pendingRoomLocked(pendingUplink)
+	ok := bytes >= 0 && items >= 0 && manager.changePendingBudgetLocked(int(bytes), int(items), pendingUplink)
+	manager.mu.Unlock()
+	if !ok {
+		t.Fatalf("cannot fill global uplink room: bytes=%d items=%d", bytes, items)
+	}
+	t.Cleanup(func() { manager.changePendingBudget(-int(bytes), -int(items), pendingUplink) })
 }
 
 // TestWebSocketBudgetWaitResumesReadsAfterAnyAdmission checks that a held
@@ -569,50 +586,56 @@ func TestWebSocketBudgetWaitResumesReadsAfterAnyAdmission(t *testing.T) {
 	}
 }
 
-// TestWebSocketBudgetWaitProgressRestartsDeadline checks that a budget that
-// admits one fragment at a time does not reach the backpressure timeout.
-func TestWebSocketBudgetWaitProgressRestartsDeadline(t *testing.T) {
+// TestWebSocketFragmentedMessagePrepaysWorstCase checks that the first frame
+// of a fragmented message reserves its worst case, so that its later
+// fragments decode after other holders take all remaining budget, and that
+// completion returns the unused prepay.
+func TestWebSocketFragmentedMessagePrepaysWorstCase(t *testing.T) {
 	f := newReadPauseFixture(t)
-	f.transport.backpressureTimeout = 150 * time.Millisecond
 	f.transport.backpressureRetry = time.Hour
 	session := f.transport.session
-	costLimit, _ := session.uplinkPendingLimits()
-	fill := costLimit - queueItemCost
-	session.mu.Lock()
-	if !session.reservePendingLocked(fill, 0, pendingUplink) {
-		session.mu.Unlock()
-		t.Fatal("failed to exhaust session uplink budget")
+	release := fillUplinkBudget(t, session)
+	batch := testFrameBatch(t, Frame{Type: FrameData, StreamID: 1, Payload: make([]byte, 60*512)})
+	var rest []byte
+	for offset := 512; offset < len(batch); offset += 512 {
+		end := min(offset+512, len(batch))
+		rest = append(rest, maskedClientFrame(t, ws.OpContinuation, end == len(batch), batch[offset:end])...)
 	}
-	session.mu.Unlock()
-	released := 0
-	defer func() {
-		session.mu.Lock()
-		defer session.mu.Unlock()
-		if !session.closed {
-			session.releasePendingLocked(fill-released, 0)
-		}
-	}()
-	f.connection.input = maskedClientFrame(t, ws.OpBinary, false, make([]byte, 512))
-	for range 60 {
-		f.connection.input = append(f.connection.input, maskedClientFrame(t, ws.OpContinuation, false, make([]byte, 512))...)
-	}
+	// Only the first fragment has arrived.
+	f.connection.input = maskedClientFrame(t, ws.OpBinary, false, batch[:512])
 	f.traffic(t)
-	if f.transport.budgetWaitSince.IsZero() {
-		t.Fatal("no budget wait")
+	if !f.connection.paused || f.transport.fragmentReservation != nil {
+		t.Fatal("first fragment admitted without its worst-case prepay")
 	}
-	started := time.Now()
-	for time.Since(started) < 400*time.Millisecond {
-		const chunk = 28 * 1024
-		session.mu.Lock()
-		session.releasePendingLocked(chunk, 0)
-		session.mu.Unlock()
-		released += chunk
-		before := len(f.connection.input)
-		f.traffic(t)
-		if len(f.connection.input) >= before {
-			t.Fatal("released budget admitted no fragment")
-		}
-		time.Sleep(20 * time.Millisecond)
+	release()
+	f.traffic(t)
+	if f.transport.fragmentReservation == nil {
+		t.Fatal("first fragment not admitted after the release")
+	}
+	worstCost, _, _, _ := session.webSocketInputCharges(f.transport.decoderOwnedLimit)
+	session.mu.Lock()
+	upCost := session.upCost
+	session.mu.Unlock()
+	if upCost < worstCost {
+		t.Fatalf("first fragment prepaid %d, want at least %d", upCost, worstCost)
+	}
+	// Other holders now take all remaining room, and the rest arrives.
+	fillUplinkBudget(t, session)
+	f.connection.input = rest
+	f.trafficUntil(t, func() bool { return len(f.transport.inbound) == 1 })
+	if len(f.connection.input) != 0 {
+		t.Fatalf("%d input bytes left", len(f.connection.input))
+	}
+	queued := <-f.transport.inbound
+	defer queued.reservation.Release()
+	if queued.payloadBytes != len(batch) {
+		t.Fatalf("message has %d bytes, want %d", queued.payloadBytes, len(batch))
+	}
+	queued.reservation.session.session.mu.Lock()
+	held := queued.reservation.session.cost
+	queued.reservation.session.session.mu.Unlock()
+	if held >= worstCost {
+		t.Fatalf("completed message still holds %d of its %d worst-case prepay", held, worstCost)
 	}
 }
 
@@ -710,7 +733,7 @@ func TestHTTPServerWebSocketBudgetWaitDefersLiveness(t *testing.T) {
 // without payload reach the decoder-owned limit.
 func TestWebSocketDecoderChargesEmptyFragments(t *testing.T) {
 	const limit = 1024
-	decoder, err := newWebSocketDecoder(maxWebSocketMessageBytes, func(size int) bool { return size <= limit })
+	decoder, err := newWebSocketDecoder(maxWebSocketMessageBytes, func(size int, _ bool) bool { return size <= limit })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -761,4 +784,111 @@ func TestHTTPServerWebSocketEmptyFragmentFloodCloses1011(t *testing.T) {
 	}
 	client.writeRaw(t, wire)
 	expectWebSocketCloseCode(t, client, ws.StatusInternalServerError, 5*time.Second)
+}
+
+// TestWebSocketControlFrameAfterFragmentWaitsForPendingUplink checks that a
+// close frame after a fragment in the same window does not overtake a queued
+// uplink message.
+func TestWebSocketControlFrameAfterFragmentWaitsForPendingUplink(t *testing.T) {
+	f := newReadPauseFixture(t)
+	first := maskedClientFrame(t, ws.OpBinary, true, testFrameBatch(t, Frame{Type: FrameOpen, StreamID: 1}))
+	fragment := maskedClientFrame(t, ws.OpBinary, false, []byte{1, 2, 3})
+	closeFrame := maskedClientFrame(t, ws.OpClose, true, []byte{0x03, 0xe8})
+	f.connection.input = append(append(append([]byte(nil), first...), fragment...), closeFrame...)
+	f.trafficUntil(t, func() bool { return len(f.transport.inbound) == 1 })
+	f.traffic(t)
+	if len(f.connection.input) != len(closeFrame) || len(f.transport.inbound) != 1 {
+		t.Fatalf("close frame overtook the queued uplink: %d input bytes, %d queued", len(f.connection.input), len(f.transport.inbound))
+	}
+	f.finishUplink()
+	_ = f.handler.onWebSocketTraffic(f.connection, f.state, f.transport)
+	if f.transport.phase != webSocketClosing {
+		t.Fatal("close frame not decoded after the uplink result")
+	}
+}
+
+// TestWebSocketUplinkAfterSessionCloseIsNormalClosure checks that an uplink
+// message processed after its session closed reports a normal closure.
+func TestWebSocketUplinkAfterSessionCloseIsNormalClosure(t *testing.T) {
+	f := newReadPauseFixture(t)
+	f.connection.input = maskedClientFrame(t, ws.OpBinary, true, testFrameBatch(t, Frame{Type: FrameOpen, StreamID: 1}))
+	f.trafficUntil(t, func() bool { return len(f.transport.inbound) == 1 })
+	input := <-f.transport.inbound
+	f.transport.session.Close()
+	if code := f.transport.processUplink(1, input); code != ws.StatusNormalClosure {
+		t.Fatalf("code = %d, want %d", code, ws.StatusNormalClosure)
+	}
+}
+
+// TestHTTPServerWebSocketLanesFragmentedMessagesDoNotDeadlock sends a 64 KiB
+// message in 1 KiB fragments on each of six lanes, the first 30 KiB of each
+// before the rest. Partial messages used to hold session budget that the
+// others needed, and lanes closed with 1011. Every message must be echoed.
+func TestHTTPServerWebSocketLanesFragmentedMessagesDoNotDeadlock(t *testing.T) {
+	const lanes, fragment, payloadSize = 6, 1024, 64 * 1024
+	app := newHTTPTestApplicationWithConfig(t, 5*time.Second, func(config *ManagerConfig) {
+		config.Carrier = CarrierWebSocketLanes
+	}, func(config *HTTPServerConfig) {
+		config.webSocketBackpressureTimeout = 2 * time.Second
+		config.webSocketBackpressureRetry = 10 * time.Millisecond
+	})
+	created := createTestSession(t, app.manager, app.profiles[0])
+	clients := make([]*webSocketTestClient, lanes+1)
+	wires := make([][]byte, lanes+1)
+	for lane := 1; lane <= lanes; lane++ {
+		client, response := dialWebSocketTest(t, app.address,
+			webSocketLaneProtocolPrefix+created.Token+"."+strconv.Itoa(lane), "", nil)
+		if response.StatusCode != 101 {
+			t.Fatalf("lane %d upgrade = %d", lane, response.StatusCode)
+		}
+		defer client.close()
+		clients[lane] = client
+		client.write(t, ws.OpBinary, true, testFrameBatch(t, Frame{Type: FrameOpen, StreamID: uint32(lane)}))
+		batch := testFrameBatch(t, Frame{Type: FrameData, StreamID: uint32(lane), Payload: make([]byte, payloadSize)})
+		for offset := 0; offset < len(batch); offset += fragment {
+			end := min(offset+fragment, len(batch))
+			opcode := ws.OpContinuation
+			if offset == 0 {
+				opcode = ws.OpBinary
+			}
+			wires[lane] = append(wires[lane], maskedClientFrame(t, opcode, end == len(batch), batch[offset:end])...)
+		}
+	}
+	eventually(t, 2*time.Second, func() bool {
+		created.Session.mu.Lock()
+		defer created.Session.mu.Unlock()
+		return len(created.Session.streams) == lanes
+	})
+	split := 30 * 1024 / (fragment + 14) * (fragment + 14)
+	for lane := 1; lane <= lanes; lane++ {
+		clients[lane].writeRaw(t, wires[lane][:split])
+	}
+	results := make(chan error, lanes)
+	for lane := 1; lane <= lanes; lane++ {
+		go func() {
+			if err := clients[lane].writeRawErr(wires[lane][split:]); err != nil {
+				results <- fmt.Errorf("lane %d write: %w", lane, err)
+				return
+			}
+			received := 0
+			for received < payloadSize {
+				frames, err := readWebSocketBatchResult(t, clients[lane], 10*time.Second)
+				if err != nil {
+					results <- fmt.Errorf("lane %d after %d bytes: %w", lane, received, err)
+					return
+				}
+				for _, frame := range frames {
+					if frame.Type == FrameData {
+						received += len(frame.Payload)
+					}
+				}
+			}
+			results <- nil
+		}()
+	}
+	for range lanes {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
 }

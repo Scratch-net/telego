@@ -153,7 +153,11 @@ func TestHTTPApplicationDoesNotRecycleProtectedCapacity(t *testing.T) {
 			if !session.reservePendingLocked(queueItemCost, 1, class) {
 				t.Fatal("cannot acquire protected test allocation")
 			}
-			session.releasePendingLocked(queueItemCost, 1)
+			if isUplinkPendingClass(class) {
+				session.releaseUpPendingLocked(queueItemCost, 1)
+			} else {
+				session.releasePendingLocked(queueItemCost, 1)
+			}
 			if session.httpApplication.cost != before.cost || session.httpApplication.items != before.items {
 				t.Fatal("protected release became ordinary application credit")
 			}

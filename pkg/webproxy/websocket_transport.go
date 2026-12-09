@@ -258,16 +258,18 @@ func (b *webSocketInboundBudget) snapshot() (int, int) {
 	return b.bytes, b.items
 }
 
+// newWebSocketOwnedInput charges size bytes to the socket budget and
+// sessionSize bytes, at least size, to the session and global budgets.
 func newWebSocketOwnedInput(
 	session *Session,
 	local *webSocketInboundBudget,
-	size int,
+	size, sessionSize int,
 ) (*webSocketOwnedInput, bool) {
 	owner := &webSocketOwnedInput{local: local, size: size, localSize: size}
 	if !local.reserve(owner, size, session.webSocketInputPayloadBound(size)) {
 		return nil, false
 	}
-	reserved, ok := session.reserveWebSocketInput(size)
+	reserved, ok := session.reserveWebSocketInput(max(size, sessionSize))
 	if !ok {
 		local.release(owner, size)
 		return nil, false
@@ -307,7 +309,9 @@ func (r *webSocketOwnedInput) resizeLocked(size int) bool {
 	if !r.local.resize(r, previous, size, r.session.session.webSocketInputPayloadBound(size)) {
 		return false
 	}
-	if !r.session.resize(size) {
+	// A fragmented message prepaid its worst case to the session at its
+	// first frame, so later fragments grow only the socket budget.
+	if size > r.session.size && !r.session.resize(size) {
 		if !r.local.resize(r, size, previous, r.session.session.webSocketInputPayloadBound(previous)) {
 			panic("failed to roll back WEB WebSocket local budget")
 		}
@@ -316,6 +320,17 @@ func (r *webSocketOwnedInput) resizeLocked(size int) bool {
 	r.size = size
 	r.localSize = size
 	return true
+}
+
+// settle returns the unused worst-case prepay of a completed message to the
+// session and global budgets.
+func (r *webSocketOwnedInput) settle() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.released {
+		return false
+	}
+	return r.session.size == r.localSize || r.session.resize(r.localSize)
 }
 
 func (r *webSocketOwnedInput) Release() {
@@ -400,7 +415,7 @@ func newWebSocketConnection(
 			maxBytes: 3 * messageLimit,
 			maxItems: maxWebSocketInboundItemsPerSocket,
 		},
-		decoderOwnedLimit:   2 * messageLimit,
+		decoderOwnedLimit:   webSocketMessageOwnedLimit(session.limits),
 		inbound:             make(chan webSocketInbound, maxWebSocketInboundItemsPerSocket),
 		uplinkResults:       make(chan webSocketUplinkResult, maxWebSocketInboundItemsPerSocket),
 		outbound:            make(chan *webSocketOutbound, maxWebSocketOutboundMessages),
@@ -417,7 +432,7 @@ func newWebSocketConnection(
 	return connection, nil
 }
 
-func (w *webSocketConnection) reserveDecodedPayload(size int) bool {
+func (w *webSocketConnection) reserveDecodedPayload(size int, final bool) bool {
 	if w == nil || w.session == nil || w.inboundBudget == nil {
 		return false
 	}
@@ -427,7 +442,15 @@ func (w *webSocketConnection) reserveDecodedPayload(size int) bool {
 		return false
 	}
 	if w.fragmentReservation == nil {
-		reservation, ok := newWebSocketOwnedInput(w.session, w.inboundBudget, size)
+		sessionSize := size
+		if !final {
+			// A fragmented message does not announce its length. Its first
+			// frame prepays the worst case to the session, so a later
+			// fragment never waits for budget while it holds part of the
+			// message: lanes cannot deadlock on partial messages.
+			sessionSize = w.decoderOwnedLimit
+		}
+		reservation, ok := newWebSocketOwnedInput(w.session, w.inboundBudget, size, sessionSize)
 		if !ok {
 			return false
 		}
@@ -564,8 +587,8 @@ func (w *webSocketConnection) pauseReadForInput(connection gnet.Conn) bool {
 	return true
 }
 
-// clearBudgetWait ends a budget wait after decoding progress or a result
-// other than missing budget. A later failure starts a new wait.
+// clearBudgetWait ends a budget wait once the held frame is admitted or
+// fails for another reason. A later failure starts a new wait.
 func (w *webSocketConnection) clearBudgetWait(connection gnet.Conn) {
 	if w.budgetWaitSince.IsZero() {
 		return
@@ -668,6 +691,9 @@ func (w *webSocketConnection) processUplink(
 	if input.chunked {
 		size := input.payloadBytes
 		if !input.reservation.grow(size) {
+			if w.sessionClosed() {
+				return ws.StatusNormalClosure
+			}
 			return ws.StatusInternalServerError
 		}
 		first := input.body
@@ -691,6 +717,9 @@ func (w *webSocketConnection) processUplink(
 		if err == nil && acknowledged == sequence {
 			return 0
 		}
+		if errors.Is(err, ErrClosed) && w.sessionClosed() {
+			return ws.StatusNormalClosure
+		}
 		if err == nil || !errors.Is(err, ErrBackpressure) {
 			return ws.StatusProtocolError
 		}
@@ -701,6 +730,17 @@ func (w *webSocketConnection) processUplink(
 			return ws.StatusInternalServerError
 		case <-retry.C:
 		}
+	}
+}
+
+// sessionClosed separates a session close, which every worker reports as a
+// normal closure, from a lane or protocol failure with the same error.
+func (w *webSocketConnection) sessionClosed() bool {
+	select {
+	case <-w.session.doneChannel():
+		return true
+	default:
+		return false
 	}
 }
 
@@ -719,7 +759,7 @@ func (w *webSocketConnection) downlinkLoop(connection gnet.Conn) {
 		}
 		if err != nil {
 			if w.ctx.Err() == nil {
-				if errors.Is(err, ErrClosed) {
+				if errors.Is(err, ErrClosed) && w.sessionClosed() {
 					// session_closed can race this failure for the one slot.
 					w.fail(connection, ws.StatusNormalClosure, "session_closed")
 				} else {
@@ -1075,7 +1115,11 @@ uplinkResults:
 			}
 			transport.uplinkPending--
 			if result.code != 0 {
-				transport.noteClose("uplink_error", result.code)
+				reason := "uplink_error"
+				if result.code == ws.StatusNormalClosure {
+					reason = "session_closed"
+				}
+				transport.noteClose(reason, result.code)
 				if !transport.beginClose(connection, result.code, nil) {
 					return gnet.Close
 				}
@@ -1134,11 +1178,14 @@ uplinkResults:
 		}
 		return h.pumpWebSocketWrites(connection, state, transport)
 	}
+	// A close frame must not overtake queued uplink messages, so every
+	// control frame waits for them, also after a fragment in this window.
+	transport.decoder.deferControl = transport.uplinkPending != 0
 	consumed, work, message, emitted, decodeErr := transport.decoder.decodeWindow(
 		peeked,
 		maxWebSocketPayloadBytesPerTraffic,
 	)
-	if consumed != 0 || !errors.Is(decodeErr, errWebSocketResource) {
+	if !errors.Is(decodeErr, errWebSocketResource) {
 		transport.clearBudgetWait(connection)
 	}
 	emittedControl := emitted && (message.typeID == webSocketMessagePing ||
@@ -1197,6 +1244,10 @@ uplinkResults:
 				reservation:  transport.fragmentReservation,
 			}
 			transport.fragmentReservation = nil
+			if !input.reservation.settle() {
+				input.reservation.Release()
+				return gnet.Close
+			}
 			// Keep worst-case prepay while decoding. A complete, bounded frame
 			// walk returns surplus before this body joins the Desktop burst queue.
 			if cost, items, valid := input.applicationBound(); valid {

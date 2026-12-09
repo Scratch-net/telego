@@ -40,8 +40,8 @@ func (m *Manager) reserveBackendPending(backend *backendStream, cost, items int,
 	if m.closed || backend.ctx.Err() != nil {
 		return false
 	}
-	byteLimit, itemLimit := m.pendingBudgetLimits(class)
-	if cost > byteLimit || items > itemLimit {
+	byteCapacity, itemCapacity := m.pendingCapacity(class)
+	if int64(cost) > byteCapacity || int64(items) > itemCapacity {
 		return false
 	}
 	if entry := m.budgetWaiters[key]; entry != nil {
@@ -93,8 +93,7 @@ func (m *Manager) wakeBudgetWaiter() {
 		if blocked[waiter.key.class] {
 			continue
 		}
-		byteLimit, itemLimit := m.pendingBudgetLimits(waiter.key.class)
-		if int64(waiter.cost) > int64(byteLimit)-m.pendingBytes || int64(waiter.items) > int64(itemLimit)-m.pendingItems {
+		if !m.fitsPendingLocked(waiter.key.class, int64(waiter.cost), int64(waiter.items)) {
 			blocked[waiter.key.class] = true
 			continue
 		}

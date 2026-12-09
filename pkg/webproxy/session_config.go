@@ -262,6 +262,31 @@ func pendingUplinkReserve(limits Limits) (int, int, bool) {
 	return cost, items, ok
 }
 
+// webSocketMessageOwnedLimit is the most that one decoded WebSocket message
+// owns: its payload and one fragment record for each of at most
+// MaxBatchFrames frames.
+func webSocketMessageOwnedLimit(limits Limits) int {
+	messageLimit := min(limits.MaxBodyBytes, maxWebSocketMessageBytes)
+	return min(2*messageLimit, messageLimit+MaxBatchFrames*webSocketFragmentBytes)
+}
+
+// webSocketInputCharges prepays a WebSocket message that owns size bytes:
+// its storage, a contiguous copy, and its application to backend queues.
+func webSocketInputCharges(limits Limits, size int) (cost, items, copyCost, applyCost int) {
+	payload := min(size, limits.MaxBodyBytes, maxWebSocketMessageBytes)
+	applyItems := min(payload/FrameHeaderSize, MaxBatchFrames)
+	copyCost = payload
+	applyCost = payload + applyItems*queueItemCost
+	return size + queueItemCost + copyCost + applyCost, 1 + applyItems, copyCost, applyCost
+}
+
+// maxUplinkBatchCharges is the largest single carrier input reservation: a
+// WebSocket message at its owned limit. An HTTP body costs less.
+func maxUplinkBatchCharges(limits Limits) (int, int) {
+	cost, items, _, _ := webSocketInputCharges(limits, webSocketMessageOwnedLimit(limits))
+	return cost, items
+}
+
 // backendHandoffReserve leaves room for a complete maximum backend response
 // to coexist with its carrier encoding. Ordinary carrier admission cannot
 // consume it. Small configurations scale the reserve to their actual limits.
