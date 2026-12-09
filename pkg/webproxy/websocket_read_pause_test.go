@@ -971,8 +971,8 @@ func TestWebSocketReleasedLaneDownlinkIsNormalClosure(t *testing.T) {
 	transport.downlinkLoop(&readPauseWebSocketConn{owner: &budgetTestOwner{queue: make(chan gnet.Runnable, 8)}})
 	select {
 	case failure := <-transport.failures:
-		if failure.code != ws.StatusNormalClosure {
-			t.Fatalf("code = %d (%s), want %d", failure.code, failure.reason, ws.StatusNormalClosure)
+		if failure.code != ws.StatusNormalClosure || failure.reason != "lane_closed" {
+			t.Fatalf("close = %d (%s), want %d (lane_closed)", failure.code, failure.reason, ws.StatusNormalClosure)
 		}
 	default:
 		t.Fatal("released lane did not end the downlink")

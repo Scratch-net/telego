@@ -733,8 +733,8 @@ func (w *webSocketConnection) processUplink(
 	}
 }
 
-// sessionClosed separates a session close, which the uplink worker reports as
-// a normal closure, from a lane failure with the same error.
+// sessionClosed separates a session close from a lane failure with the same
+// error. The uplink worker reports only a session close as a normal closure.
 func (w *webSocketConnection) sessionClosed() bool {
 	select {
 	case <-w.session.doneChannel():
@@ -761,7 +761,11 @@ func (w *webSocketConnection) downlinkLoop(connection gnet.Conn) {
 			if w.ctx.Err() == nil {
 				if errors.Is(err, ErrClosed) {
 					// session_closed can race this failure for the one slot.
-					w.fail(connection, ws.StatusNormalClosure, "session_closed")
+					reason := "session_closed"
+					if !w.sessionClosed() {
+						reason = "lane_closed"
+					}
+					w.fail(connection, ws.StatusNormalClosure, reason)
 				} else {
 					w.fail(connection, ws.StatusProtocolError, "downlink_error")
 				}

@@ -332,8 +332,8 @@ func (b *backendStream) pumpRead(backend Backend) (bool, error) {
 		return false, ErrClosed
 	}
 	allowance := min(int(state.sendCredit), s.downPayloadLimit(RelayDataChunk), readable)
-	controlBytes, _, _ := pendingControlReserve(s.limits)
-	allowance = min(allowance, s.limits.MaxPendingPerSession-controlBytes-s.pendingCost-FrameHeaderSize-queueItemCost)
+	roomCost, _ := s.pendingRoomLocked(pendingHandoff)
+	allowance = min(allowance, roomCost-FrameHeaderSize-queueItemCost)
 	if allowance <= 0 {
 		s.mu.Unlock()
 		return false, nil

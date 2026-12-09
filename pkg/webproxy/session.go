@@ -1377,9 +1377,10 @@ func (s *Session) backendData(streamID uint32, data []byte, streamDone <-chan st
 		}
 		queued := s.queueFrameLocked(FrameData, streamID, data)
 		var released <-chan struct{}
-		if !queued && s.manager != nil {
-			// Wait for global releases from now on, then retry the release
-			// that came before.
+		if !queued && s.manager != nil && s.dataFrameAllowanceLocked(len(data)) == len(data) {
+			// The session has room, so the global budget is short. Wait for
+			// global releases from now on, then retry the release that came
+			// before.
 			s.manager.mu.Lock()
 			released = s.manager.pendingReleaseWaitLocked()
 			s.manager.mu.Unlock()
@@ -1537,6 +1538,11 @@ func subtractReserve(cost, items, reserveCost, reserveItems int) (int, int) {
 
 func (s *Session) dataFrameAllowanceLocked(limit int) int {
 	roomCost, roomItems := s.pendingRoomLocked(pendingDownlink)
+	if s.manager != nil {
+		// A frame over the global downlink capacity could never queue.
+		capacity, _ := s.manager.pendingCapacity(pendingDownlink)
+		roomCost = int(min(int64(roomCost), capacity))
+	}
 	if roomItems < 1 {
 		return 0
 	}
@@ -1552,18 +1558,31 @@ func (s *Session) reservePendingLocked(cost, items int, class pendingClass) bool
 }
 
 // pendingRoomLocked is what class can reserve now in this session, before the
-// global budget: its class limit on all pending charges, and for carrier input
-// and downlink admission also its direction limit.
+// global budget: its class limit on all pending charges, and for carrier
+// input, downlink, and handoff admission also a direction limit.
+//
+// Handoff and control charges can take the downlink over its limit, handoff
+// by at most its reserve and control within its reserve. Both reserves are
+// outside the base, so carrier input does not count that excess against the
+// base: a full downlink always leaves it one maximum message, and the session
+// limit still holds.
 func (s *Session) pendingRoomLocked(class pendingClass) (int, int) {
 	costLimit, itemLimit := s.classPendingLimits(class)
 	cost, items := costLimit-s.pendingCost, itemLimit-s.pendingItems
 	upCost, upItems, downCost, downItems := s.directionPendingLimits()
+	downUsedCost, downUsedItems := s.pendingCost-s.upCost, s.pendingItems-s.upItems
 	switch class {
 	case pendingUplink:
-		cost, items = min(cost, upCost-s.upCost), min(items, upItems-s.upItems)
+		cost = min(upCost-s.upCost, costLimit-s.upCost-min(downUsedCost, downCost),
+			s.limits.MaxPendingPerSession-s.pendingCost)
+		items = min(upItems-s.upItems, itemLimit-s.upItems-min(downUsedItems, downItems),
+			s.limits.MaxPendingItemsPerSession-s.pendingItems)
 	case pendingDownlink:
-		cost = min(cost, downCost-(s.pendingCost-s.upCost))
-		items = min(items, downItems-(s.pendingItems-s.upItems))
+		cost, items = min(cost, downCost-downUsedCost), min(items, downItems-downUsedItems)
+	case pendingHandoff:
+		handoffCost, handoffItems := backendHandoffReserve(s.limits)
+		cost = min(cost, downCost+handoffCost-downUsedCost)
+		items = min(items, downItems+handoffItems-downUsedItems)
 	}
 	return cost, items
 }

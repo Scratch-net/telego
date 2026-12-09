@@ -123,9 +123,10 @@ func (x *budgetTestFixture) fillGlobal(t *testing.T, class pendingClass) int {
 	limit, _ := x.manager.pendingBudgetLimits(class)
 	cost := limit - int(x.manager.pendingBytes)
 	x.manager.mu.Unlock()
+	// Control has no direction limit, so one producer can take the pool.
 	producer := x.sessions[0]
 	producer.mu.Lock()
-	ok := producer.reservePendingLocked(cost, 0, pendingHandoff)
+	ok := producer.reservePendingLocked(cost, 0, pendingControl)
 	producer.mu.Unlock()
 	if !ok {
 		t.Fatal("cannot construct global pressure")
@@ -406,7 +407,7 @@ func TestBackendGlobalItemReleaseResumesInput(t *testing.T) {
 	x.manager.mu.Unlock()
 	producer := x.sessions[0]
 	producer.mu.Lock()
-	ok := producer.reservePendingLocked(items*queueItemCost, items, pendingHandoff)
+	ok := producer.reservePendingLocked(items*queueItemCost, items, pendingControl)
 	producer.mu.Unlock()
 	if !ok {
 		t.Fatal("could not fill global item budget")

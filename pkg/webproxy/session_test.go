@@ -923,6 +923,11 @@ func TestDialBackendDataWaitsForGlobalBudget(t *testing.T) {
 	if len(frames) != 0 {
 		t.Fatalf("frames beyond the global budget: %v", frames)
 	}
+	eventually(t, 2*time.Second, func() bool {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		return manager.pendingReleased != nil
+	})
 	manager.mu.Lock()
 	manager.changePendingBudgetLocked(-int(bytes), -int(items), pendingDownlink)
 	manager.mu.Unlock()
@@ -936,4 +941,127 @@ func TestDialBackendDataWaitsForGlobalBudget(t *testing.T) {
 		}
 	}
 	t.Fatal("held data not delivered after the global release")
+}
+
+// TestDialBackendReadFitsGlobalCapacity checks that a dial backend reads at
+// most what the global downlink can ever hold, so its data never waits for a
+// release that cannot come.
+func TestDialBackendReadFitsGlobalCapacity(t *testing.T) {
+	const capacity = 50_000
+	profiles := testProfiles(t)
+	dialer := newPipeDialer()
+	manager := testManager(t, profiles, func(config *ManagerConfig) {
+		controlCost, _, _ := pendingControlReserve(config.Limits)
+		config.Limits.MaxPendingGlobal = controlCost*config.Limits.MaxSessions + capacity
+		config.Limits.MaxPendingPerSession = config.Limits.MaxPendingGlobal
+	}, dialer.DialContext)
+	if bytes, _ := manager.pendingCapacity(pendingDownlink); bytes != capacity {
+		t.Fatalf("global downlink capacity = %d, want %d", bytes, capacity)
+	}
+	session := createTestSession(t, manager, profiles[0]).Session
+	if _, err := session.ProcessUp(1, testFrameBatch(t, Frame{Type: FrameOpen, StreamID: 1})); err != nil {
+		t.Fatal(err)
+	}
+	peer := dialer.Peer(t)
+	defer peer.Close()
+	go func() { _, _ = peer.Write(make([]byte, RelayDataChunk)) }()
+	cursor, received := uint64(0), 0
+	deadline := time.Now().Add(2 * time.Second)
+	for received < RelayDataChunk && time.Now().Before(deadline) {
+		body, next, err := session.Poll(context.Background(), cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cursor = next
+		if len(body) == 0 {
+			continue
+		}
+		frames, err := ParseBatch(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, frame := range frames {
+			switch frame.Type {
+			case FrameData:
+				received += len(frame.Payload)
+			case FrameClose:
+				t.Fatalf("stream closed after %d bytes", received)
+			}
+		}
+	}
+	if received != RelayDataChunk {
+		t.Fatalf("received %d of %d bytes", received, RelayDataChunk)
+	}
+}
+
+// TestSessionDownlinkOverLimitLeavesOneMessage checks that handoff and
+// control charges over the downlink limit leave carrier input one maximum
+// message, and that the session limit still holds.
+func TestSessionDownlinkOverLimitLeavesOneMessage(t *testing.T) {
+	app := newHTTPTestApplicationWithConfig(t, time.Second, func(config *ManagerConfig) {
+		config.BackendFactory = func(BackendOpenOptions) (Backend, error) { return nil, ErrClosed }
+	}, nil)
+	_, session, _ := createOwnerTestSession(t, app)
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	upCost, upItems := maxUplinkBatchCharges(session.limits)
+	controlCost, controlItems, _ := pendingControlReserve(session.limits)
+	handoffCost, handoffItems := backendHandoffReserve(session.limits)
+	_, _, downCost, downItems := session.directionPendingLimits()
+	for _, class := range []pendingClass{pendingDownlink, pendingHandoff, pendingControl} {
+		cost, items := session.pendingRoomLocked(class)
+		if class == pendingControl {
+			cost, items = controlCost, controlItems
+		}
+		if !session.reservePendingLocked(cost, items, class) {
+			t.Fatalf("cannot fill class %d with %d/%d", class, cost, items)
+		}
+	}
+	if overCost, overItems := session.pendingCost-downCost, session.pendingItems-downItems; overCost > handoffCost+controlCost || overItems > handoffItems+controlItems {
+		t.Fatalf("downlink over its limit by %d/%d, want at most %d/%d", overCost, overItems, handoffCost+controlCost, handoffItems+controlItems)
+	}
+	if cost, items := session.pendingRoomLocked(pendingUplink); cost < upCost || items < upItems {
+		t.Fatalf("carrier input room %d/%d, want at least %d/%d", cost, items, upCost, upItems)
+	}
+	if !session.reservePendingLocked(upCost, upItems, pendingUplink) {
+		t.Fatal("full downlink blocked one maximum message")
+	}
+	if session.pendingCost > session.limits.MaxPendingPerSession || session.pendingItems > session.limits.MaxPendingItemsPerSession {
+		t.Fatalf("pending %d/%d over the session limit", session.pendingCost, session.pendingItems)
+	}
+}
+
+// TestManagerDownlinkOverLimitLeavesUplinkShare checks the same across
+// sessions with the handoff and control reserves of all sessions.
+func TestManagerDownlinkOverLimitLeavesUplinkShare(t *testing.T) {
+	app := newHTTPTestApplicationWithConfig(t, time.Second, func(config *ManagerConfig) {
+		config.BackendFactory = func(BackendOpenOptions) (Backend, error) { return nil, ErrClosed }
+	}, nil)
+	m := app.manager
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	byteLimit, itemLimit := m.pendingBudgetLimits(pendingUplink)
+	upBytes, upItems := maxUplinkBatchCharges(m.limits)
+	controlBytes, controlItems, _ := pendingControlReserve(m.limits)
+	sessions := m.limits.MaxSessions
+	for _, class := range []pendingClass{pendingDownlink, pendingHandoff, pendingControl} {
+		bytes, items := m.pendingRoomLocked(class)
+		if class == pendingControl {
+			bytes, items = int64(controlBytes*sessions), int64(controlItems*sessions)
+		}
+		if !m.changePendingBudgetLocked(int(bytes), int(items), class) {
+			t.Fatalf("cannot fill class %d with %d/%d", class, bytes, items)
+		}
+	}
+	wantBytes, wantItems := int64(max(byteLimit/4, upBytes)), int64(max(itemLimit/4, upItems))
+	bytes, items := m.pendingRoomLocked(pendingUplink)
+	if bytes < wantBytes || items < wantItems {
+		t.Fatalf("carrier input room %d/%d, want at least %d/%d", bytes, items, wantBytes, wantItems)
+	}
+	if !m.changePendingBudgetLocked(int(bytes), int(items), pendingUplink) {
+		t.Fatal("cannot reserve the carrier input room")
+	}
+	if m.pendingBytes > int64(m.limits.MaxPendingGlobal) || m.pendingItems > int64(m.limits.MaxPendingItemsGlobal) {
+		t.Fatalf("pending %d/%d over the global limit", m.pendingBytes, m.pendingItems)
+	}
 }

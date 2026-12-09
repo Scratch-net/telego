@@ -467,9 +467,9 @@ func TestWebSocketDecoderLimitsFragmentsPerMessage(t *testing.T) {
 	}
 }
 
-// TestWebSocketOwnedLimitHoldsLargestMessage checks that a maximum message in
-// MaxBatchFrames fragments, with one fragment over many read quanta, fits
-// the owned limit.
+// TestWebSocketOwnedLimitHoldsLargestMessage checks that the message with the
+// most fragment records fits the owned limit: MaxBatchFrames fragments, of
+// which as many as possible span two read quanta.
 func TestWebSocketOwnedLimitHoldsLargestMessage(t *testing.T) {
 	limit := webSocketMessageOwnedLimit(DefaultLimits())
 	owned := 0
@@ -480,9 +480,15 @@ func TestWebSocketOwnedLimitHoldsLargestMessage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire := maskedClientFrame(t, ws.OpBinary, false, make([]byte, maxWebSocketMessageBytes-(MaxBatchFrames-1)))
-	for fragment := range MaxBatchFrames - 1 {
-		wire = append(wire, maskedClientFrame(t, ws.OpContinuation, fragment == MaxBatchFrames-2, []byte{0})...)
+	// The first payload shares its record with the message, so it is short.
+	wire := maskedClientFrame(t, ws.OpBinary, false, []byte{0})
+	long := make([]byte, maxWebSocketPayloadBytesPerTraffic+1)
+	longFragments := (maxWebSocketMessageBytes - 1) / len(long)
+	for range longFragments {
+		wire = append(wire, maskedClientFrame(t, ws.OpContinuation, false, long)...)
+	}
+	for fragment := range MaxBatchFrames - 1 - longFragments {
+		wire = append(wire, maskedClientFrame(t, ws.OpContinuation, fragment == MaxBatchFrames-2-longFragments, nil)...)
 	}
 	for len(wire) != 0 {
 		consumed, _, _, emitted, err := decoder.DecodeBounded(wire, maxWebSocketPayloadBytesPerTraffic)
