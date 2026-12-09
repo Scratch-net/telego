@@ -365,7 +365,7 @@ type webSocketConnection struct {
 	uplinkPending       int
 	livenessExpired     bool
 	readPaused          bool // owner-only: the next frame waits for input budget
-	inputOverLimit      bool // owner-only: a frame exceeds decoderOwnedLimit
+	inputOverLimit      bool // owner-only: a frame exceeds decoderOwnedLimit; closes with 1009
 	budgetWaitSince     time.Time
 	budgetRetry         *time.Timer
 	controlInputBytes   int
@@ -733,8 +733,8 @@ func (w *webSocketConnection) processUplink(
 	}
 }
 
-// sessionClosed separates a session close, which every worker reports as a
-// normal closure, from a lane or protocol failure with the same error.
+// sessionClosed separates a session close, which the uplink worker reports as
+// a normal closure, from a lane failure with the same error.
 func (w *webSocketConnection) sessionClosed() bool {
 	select {
 	case <-w.session.doneChannel():
@@ -759,7 +759,7 @@ func (w *webSocketConnection) downlinkLoop(connection gnet.Conn) {
 		}
 		if err != nil {
 			if w.ctx.Err() == nil {
-				if errors.Is(err, ErrClosed) && w.sessionClosed() {
+				if errors.Is(err, ErrClosed) {
 					// session_closed can race this failure for the one slot.
 					w.fail(connection, ws.StatusNormalClosure, "session_closed")
 				} else {
@@ -1220,7 +1220,7 @@ uplinkResults:
 		if !errors.Is(decodeErr, errWebSocketResource) || !transport.pauseReadForInput(connection) {
 			code := ws.StatusProtocolError
 			switch {
-			case errors.Is(decodeErr, errWebSocketTooLarge):
+			case errors.Is(decodeErr, errWebSocketTooLarge) || transport.inputOverLimit:
 				code = ws.StatusMessageTooBig
 			case errors.Is(decodeErr, errWebSocketResource):
 				code = ws.StatusInternalServerError
@@ -1244,17 +1244,20 @@ uplinkResults:
 				reservation:  transport.fragmentReservation,
 			}
 			transport.fragmentReservation = nil
-			if !input.reservation.settle() {
-				input.reservation.Release()
-				return gnet.Close
-			}
+			admitted := input.reservation.settle()
 			// Keep worst-case prepay while decoding. A complete, bounded frame
 			// walk returns surplus before this body joins the Desktop burst queue.
-			if cost, items, valid := input.applicationBound(); valid {
-				if !input.reservation.session.sealApplication(cost, items) {
-					input.reservation.Release()
+			if cost, items, valid := input.applicationBound(); admitted && valid {
+				admitted = input.reservation.session.sealApplication(cost, items)
+			}
+			if !admitted {
+				// Settling and sealing fail only after the session closed.
+				input.reservation.Release()
+				transport.noteClose("session_closed", ws.StatusNormalClosure)
+				if !transport.beginClose(connection, ws.StatusNormalClosure, nil) {
 					return gnet.Close
 				}
+				break
 			}
 			select {
 			case transport.inbound <- input:

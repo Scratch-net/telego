@@ -497,7 +497,7 @@ func TestWebSocketFrameLimitDrainsRetainedInput(t *testing.T) {
 }
 
 // TestWebSocketFrameOverOwnedLimitClosesAtOnce checks that a frame that no
-// released budget can admit closes the WebSocket with 1011 instead of waiting.
+// released budget can admit closes the WebSocket with 1009 instead of waiting.
 func TestWebSocketFrameOverOwnedLimitClosesAtOnce(t *testing.T) {
 	f := newReadPauseFixture(t)
 	f.transport.decoderOwnedLimit = 1024
@@ -508,8 +508,8 @@ func TestWebSocketFrameOverOwnedLimitClosesAtOnce(t *testing.T) {
 	if f.connection.pauses != 0 || f.transport.phase != webSocketClosing {
 		t.Fatalf("over-limit frame: pauses=%d phase=%v", f.connection.pauses, f.transport.phase)
 	}
-	if len(f.connection.writes) != 1 || !bytes.Equal(f.connection.writes[0], []byte{0x88, 0x02, 0x03, 0xf3}) {
-		t.Fatalf("close frame = %x, want 1011", f.connection.writes)
+	if len(f.connection.writes) != 1 || !bytes.Equal(f.connection.writes[0], []byte{0x88, 0x02, 0x03, 0xf1}) {
+		t.Fatalf("close frame = %x, want 1009", f.connection.writes)
 	}
 }
 
@@ -760,10 +760,11 @@ func TestWebSocketDecoderChargesEmptyFragments(t *testing.T) {
 	t.Fatal("empty fragments never reached the decoder-owned limit")
 }
 
-// TestHTTPServerWebSocketEmptyFragmentFloodCloses1011 checks through real gnet
-// that a flood of empty continuation frames ends with 1011 at the
-// decoder-owned limit, even for a client that answers pings.
-func TestHTTPServerWebSocketEmptyFragmentFloodCloses1011(t *testing.T) {
+// TestHTTPServerWebSocketEmptyFragmentFloodCloses1009 checks through real gnet
+// that a flood of empty continuation frames ends with 1009 at the
+// decoder-owned limit, even for a client that answers pings. A small message
+// limit caps the fragment records below MaxBatchFrames.
+func TestHTTPServerWebSocketEmptyFragmentFloodCloses1009(t *testing.T) {
 	const messageLimit = 4 * 1024
 	app := newHTTPTestApplicationWithConfig(t, 5*time.Second, func(config *ManagerConfig) {
 		config.Carrier = CarrierWebSocket
@@ -783,7 +784,7 @@ func TestHTTPServerWebSocketEmptyFragmentFloodCloses1011(t *testing.T) {
 		wire = append(wire, empty...)
 	}
 	client.writeRaw(t, wire)
-	expectWebSocketCloseCode(t, client, ws.StatusInternalServerError, 5*time.Second)
+	expectWebSocketCloseCode(t, client, ws.StatusMessageTooBig, 5*time.Second)
 }
 
 // TestWebSocketControlFrameAfterFragmentWaitsForPendingUplink checks that a
@@ -890,5 +891,90 @@ func TestHTTPServerWebSocketLanesFragmentedMessagesDoNotDeadlock(t *testing.T) {
 		if err := <-results; err != nil {
 			t.Error(err)
 		}
+	}
+}
+
+// TestWebSocketFragmentedMessageStartsBesideFullDownlink checks that a full
+// downlink leaves room for the worst-case prepay of a fragmented message.
+func TestWebSocketFragmentedMessageStartsBesideFullDownlink(t *testing.T) {
+	f := newReadPauseFixture(t)
+	session := f.transport.session
+	session.mu.Lock()
+	cost, items := session.pendingRoomLocked(pendingDownlink)
+	filled := session.reservePendingLocked(cost, items, pendingDownlink)
+	session.mu.Unlock()
+	if !filled {
+		t.Fatal("cannot fill the downlink")
+	}
+	batch := testFrameBatch(t, Frame{Type: FrameData, StreamID: 1, Payload: make([]byte, 64*1024)})
+	for offset := 0; offset < len(batch); offset += 1024 {
+		end := min(offset+1024, len(batch))
+		opcode := ws.OpContinuation
+		if offset == 0 {
+			opcode = ws.OpBinary
+		}
+		f.connection.input = append(f.connection.input, maskedClientFrame(t, opcode, end == len(batch), batch[offset:end])...)
+	}
+	f.trafficUntil(t, func() bool { return len(f.transport.inbound) == 1 || f.connection.pauses != 0 })
+	if f.connection.pauses != 0 {
+		t.Fatal("full downlink paused a fragmented message")
+	}
+	f.finishUplink()
+	session.mu.Lock()
+	session.releasePendingLocked(cost, items)
+	session.mu.Unlock()
+}
+
+// TestWebSocketMessageCompletedAfterSessionCloseIsNormalClosure checks that a
+// fragmented message completed after its session closed ends the WebSocket
+// with a 1000 close frame.
+func TestWebSocketMessageCompletedAfterSessionCloseIsNormalClosure(t *testing.T) {
+	f := newReadPauseFixture(t)
+	batch := testFrameBatch(t, Frame{Type: FrameOpen, StreamID: 1})
+	f.connection.input = maskedClientFrame(t, ws.OpBinary, false, batch[:4])
+	f.traffic(t)
+	if f.transport.fragmentReservation == nil {
+		t.Fatal("first fragment not reserved")
+	}
+	f.transport.session.Close()
+	f.connection.input = maskedClientFrame(t, ws.OpContinuation, true, batch[4:])
+	if action := f.handler.onWebSocketTraffic(f.connection, f.state, f.transport); action != gnet.None {
+		t.Fatalf("traffic action = %v", action)
+	}
+	if f.transport.phase != webSocketClosing || len(f.connection.writes) != 1 ||
+		!bytes.Equal(f.connection.writes[0], []byte{0x88, 0x02, 0x03, 0xe8}) {
+		t.Fatalf("close frame = %x, want 1000", f.connection.writes)
+	}
+}
+
+// TestWebSocketReleasedLaneDownlinkIsNormalClosure checks that the downlink of
+// a lane released while its session stays open ends with 1000.
+func TestWebSocketReleasedLaneDownlinkIsNormalClosure(t *testing.T) {
+	profiles := testProfiles(t)
+	manager := testManager(t, profiles, func(config *ManagerConfig) {
+		config.Carrier = CarrierWebSocketLanes
+		config.Timeouts.LongPoll = time.Hour
+	}, nil)
+	session := createTestSession(t, manager, profiles[0]).Session
+	lease := session.AcquireWebSocketLane(7)
+	if lease == nil {
+		t.Fatal("lane not acquired")
+	}
+	transport, err := newWebSocketConnection(session, lease, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(transport.close)
+	session.mu.Lock()
+	session.releaseCarrierLaneLocked(7)
+	session.mu.Unlock()
+	transport.downlinkLoop(&readPauseWebSocketConn{owner: &budgetTestOwner{queue: make(chan gnet.Runnable, 8)}})
+	select {
+	case failure := <-transport.failures:
+		if failure.code != ws.StatusNormalClosure {
+			t.Fatalf("code = %d (%s), want %d", failure.code, failure.reason, ws.StatusNormalClosure)
+		}
+	default:
+		t.Fatal("released lane did not end the downlink")
 	}
 }

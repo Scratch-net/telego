@@ -466,3 +466,33 @@ func TestWebSocketDecoderLimitsFragmentsPerMessage(t *testing.T) {
 		t.Fatalf("fragment %d: %v, want errWebSocketTooLarge", MaxBatchFrames+1, err)
 	}
 }
+
+// TestWebSocketOwnedLimitHoldsLargestMessage checks that a maximum message in
+// MaxBatchFrames fragments, with one fragment over many read quanta, fits
+// the owned limit.
+func TestWebSocketOwnedLimitHoldsLargestMessage(t *testing.T) {
+	limit := webSocketMessageOwnedLimit(DefaultLimits())
+	owned := 0
+	decoder, err := newWebSocketDecoder(maxWebSocketMessageBytes, func(size int, _ bool) bool {
+		owned = size
+		return size <= limit
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := maskedClientFrame(t, ws.OpBinary, false, make([]byte, maxWebSocketMessageBytes-(MaxBatchFrames-1)))
+	for fragment := range MaxBatchFrames - 1 {
+		wire = append(wire, maskedClientFrame(t, ws.OpContinuation, fragment == MaxBatchFrames-2, []byte{0})...)
+	}
+	for len(wire) != 0 {
+		consumed, _, _, emitted, err := decoder.DecodeBounded(wire, maxWebSocketPayloadBytesPerTraffic)
+		if err != nil {
+			t.Fatalf("owned %d of limit %d: %v", owned, limit, err)
+		}
+		if emitted {
+			return
+		}
+		wire = wire[consumed:]
+	}
+	t.Fatal("message not emitted")
+}

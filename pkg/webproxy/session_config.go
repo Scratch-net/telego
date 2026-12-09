@@ -199,6 +199,19 @@ func validateManagerConfig(config ManagerConfig) error {
 	if _, _, ok := pendingUplinkReserve(limits); !ok {
 		return fmt.Errorf("%w: uplink reserve overflows", ErrInvalidManagerConfig)
 	}
+	if config.Carrier.usesWebSocket() {
+		// The first frame of a fragmented message prepays a maximum
+		// message. Without room for it beside one downlink batch, a
+		// fragmented message could never start while the downlink is full.
+		upCost, upItems := maxUplinkBatchCharges(limits)
+		downCost, downItems, _ := pendingUplinkReserve(limits)
+		factory := config.BackendFactory != nil
+		sessionCost, sessionItems := sessionPendingBase(limits, factory)
+		globalCost, globalItems := globalPendingLimits(limits, factory, pendingUplink)
+		if min(sessionCost, globalCost) < upCost+downCost || min(sessionItems, globalItems) < upItems+downItems {
+			return fmt.Errorf("%w: WebSocket pending limits cannot hold one maximum message beside one downlink batch", ErrInvalidManagerConfig)
+		}
+	}
 
 	timeouts := config.Timeouts
 	if timeouts.BackendDial <= 0 || timeouts.LongPoll <= 0 ||
@@ -263,11 +276,13 @@ func pendingUplinkReserve(limits Limits) (int, int, bool) {
 }
 
 // webSocketMessageOwnedLimit is the most that one decoded WebSocket message
-// owns: its payload and one fragment record for each of at most
-// MaxBatchFrames frames.
+// owns: its payload and its fragment records. Each of at most MaxBatchFrames
+// frames has one record, and one more for each further read quantum of its
+// payload. Small message limits cap the records at the message limit.
 func webSocketMessageOwnedLimit(limits Limits) int {
 	messageLimit := min(limits.MaxBodyBytes, maxWebSocketMessageBytes)
-	return min(2*messageLimit, messageLimit+MaxBatchFrames*webSocketFragmentBytes)
+	quanta := (messageLimit + maxWebSocketPayloadBytesPerTraffic - 1) / maxWebSocketPayloadBytesPerTraffic
+	return min(2*messageLimit, messageLimit+(MaxBatchFrames+quanta)*webSocketFragmentBytes)
 }
 
 // webSocketInputCharges prepays a WebSocket message that owns size bytes:
@@ -280,11 +295,75 @@ func webSocketInputCharges(limits Limits, size int) (cost, items, copyCost, appl
 	return size + queueItemCost + copyCost + applyCost, 1 + applyItems, copyCost, applyCost
 }
 
-// maxUplinkBatchCharges is the largest single carrier input reservation: a
-// WebSocket message at its owned limit. An HTTP body costs less.
+// maxUplinkBatchCharges is the largest carrier input reservation that the
+// next uplink message needs: a WebSocket message at its owned limit. The next
+// HTTP body in sequence costs less.
 func maxUplinkBatchCharges(limits Limits) (int, int) {
 	cost, items, _, _ := webSocketInputCharges(limits, webSocketMessageOwnedLimit(limits))
 	return cost, items
+}
+
+// directionReserves splits a base that both directions share. The uplink
+// leaves upReserve to the downlink, at least one maximum downlink batch
+// (pendingUplinkReserve), and the downlink leaves downReserve to the uplink,
+// at least one maximum uplink message. share raises both reserves. A
+// direction never leaves so much that it cannot hold one maximum batch of its
+// own. A base that holds both maximum batches, which WebSocket carriers
+// require, keeps both full reserves.
+func directionReserves(
+	limits Limits,
+	baseCost, baseItems, shareCost, shareItems int,
+) (upReserveCost, downReserveCost, upReserveItems, downReserveItems int) {
+	upCost, upItems := maxUplinkBatchCharges(limits)
+	downCost, downItems, _ := pendingUplinkReserve(limits)
+	upReserveCost = min(max(shareCost, downCost), max(0, baseCost-upCost))
+	downReserveCost = min(max(shareCost, upCost), max(0, baseCost-downCost))
+	upReserveItems = min(max(shareItems, downItems), max(0, baseItems-upItems))
+	downReserveItems = min(max(shareItems, upItems), max(0, baseItems-downItems))
+	return upReserveCost, downReserveCost, upReserveItems, downReserveItems
+}
+
+// sessionPendingBase limits all pending charges of one session when carrier
+// input or the downlink reserves. It leaves the control reserve and, with a
+// backend factory, the backend handoff reserve.
+func sessionPendingBase(limits Limits, factory bool) (int, int) {
+	reserveCost, reserveItems, _ := pendingControlReserve(limits)
+	if factory {
+		cost, items := backendHandoffReserve(limits)
+		reserveCost += cost
+		reserveItems += items
+	}
+	return subtractReserve(
+		limits.MaxPendingPerSession,
+		limits.MaxPendingItemsPerSession,
+		reserveCost,
+		reserveItems,
+	)
+}
+
+// globalPendingLimits limits all pending charges across sessions when class
+// reserves. Control may use everything. Other classes leave the control
+// reserves of all sessions, and with a backend factory the handoff reserves.
+func globalPendingLimits(limits Limits, factory bool, class pendingClass) (int, int) {
+	byteLimit := limits.MaxPendingGlobal
+	itemLimit := limits.MaxPendingItemsGlobal
+	if class != pendingControl {
+		reserveBytes, reserveItems, _ := pendingControlReserve(limits)
+		reserveBytes, _ = checkedMulInt(reserveBytes, limits.MaxSessions)
+		reserveItems, _ = checkedMulInt(reserveItems, limits.MaxSessions)
+		byteLimit -= reserveBytes
+		itemLimit -= reserveItems
+	}
+	if factory && class != pendingControl && class != pendingHandoff {
+		reserveBytes, reserveItems := backendHandoffReserve(limits)
+		if class == pendingBackendInput {
+			reserveBytes /= 2
+			reserveItems /= 2
+		}
+		byteLimit -= reserveBytes * limits.MaxSessions
+		itemLimit -= reserveItems * limits.MaxSessions
+	}
+	return byteLimit, itemLimit
 }
 
 // backendHandoffReserve leaves room for a complete maximum backend response

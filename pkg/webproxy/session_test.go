@@ -791,59 +791,75 @@ func assertSingleFrameType(t *testing.T, body []byte, frameType FrameType, strea
 }
 
 // TestSessionDirectionLimitsKeepRoomForEachDirection checks that carrier
-// input at its limit leaves the downlink one batch reserve, and the downlink
-// at its limit leaves carrier input one batch reserve.
+// input at its limit leaves the downlink one maximum downlink batch, and the
+// downlink at its limit leaves carrier input one maximum uplink message.
 func TestSessionDirectionLimitsKeepRoomForEachDirection(t *testing.T) {
-	profiles := testProfiles(t)
-	manager := testManager(t, profiles, nil, nil)
-	session := createTestSession(t, manager, profiles[0]).Session
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	reserveCost, reserveItems, _ := pendingUplinkReserve(session.limits)
-
-	upCost, upItems := session.pendingRoomLocked(pendingUplink)
-	if !session.reservePendingLocked(upCost, upItems, pendingUplink) {
-		t.Fatal("cannot fill carrier input")
-	}
-	if session.reservePendingLocked(1, 0, pendingUplink) {
-		t.Fatal("carrier input exceeded its direction limit")
-	}
-	if cost, items := session.pendingRoomLocked(pendingDownlink); cost < reserveCost || items < reserveItems {
-		t.Fatalf("downlink room %d/%d, want at least %d/%d", cost, items, reserveCost, reserveItems)
-	}
-	if !session.reservePendingLocked(reserveCost, reserveItems, pendingDownlink) {
-		t.Fatal("full carrier input blocked the downlink reserve")
-	}
-	session.releasePendingLocked(reserveCost, reserveItems)
-	session.releaseUpPendingLocked(upCost, upItems)
-
-	downCost, downItems := session.pendingRoomLocked(pendingDownlink)
-	if !session.reservePendingLocked(downCost, downItems, pendingDownlink) {
-		t.Fatal("cannot fill the downlink")
-	}
-	if cost, items := session.pendingRoomLocked(pendingUplink); cost < reserveCost || items < reserveItems {
-		t.Fatalf("carrier input room %d/%d, want at least %d/%d", cost, items, reserveCost, reserveItems)
-	}
-	if !session.reservePendingLocked(reserveCost, reserveItems, pendingUplink) {
-		t.Fatal("full downlink blocked the carrier input reserve")
-	}
-	session.releaseUpPendingLocked(reserveCost, reserveItems)
-	session.releasePendingLocked(downCost, downItems)
-	if session.pendingCost != 0 || session.pendingItems != 0 || session.upCost != 0 || session.upItems != 0 {
-		t.Fatalf("released budget: pending %d/%d, uplink %d/%d", session.pendingCost, session.pendingItems, session.upCost, session.upItems)
+	for _, factory := range []bool{false, true} {
+		var session *Session
+		if factory {
+			app := newHTTPTestApplicationWithConfig(t, time.Second, func(config *ManagerConfig) {
+				config.BackendFactory = func(BackendOpenOptions) (Backend, error) { return nil, ErrClosed }
+			}, nil)
+			_, session, _ = createOwnerTestSession(t, app)
+		} else {
+			profiles := testProfiles(t)
+			session = createTestSession(t, testManager(t, profiles, nil, nil), profiles[0]).Session
+		}
+		upCost, upItems := maxUplinkBatchCharges(session.limits)
+		downCost, downItems, _ := pendingUplinkReserve(session.limits)
+		release := func(class pendingClass, cost, items int) {
+			if class == pendingUplink {
+				session.releaseUpPendingLocked(cost, items)
+			} else {
+				session.releasePendingLocked(cost, items)
+			}
+		}
+		for _, direction := range []struct {
+			fill, other pendingClass
+			cost, items int
+		}{
+			{fill: pendingUplink, other: pendingDownlink, cost: downCost, items: downItems},
+			{fill: pendingDownlink, other: pendingUplink, cost: upCost, items: upItems},
+		} {
+			session.mu.Lock()
+			cost, items := session.pendingRoomLocked(direction.fill)
+			if !session.reservePendingLocked(cost, items, direction.fill) || session.reservePendingLocked(1, 0, direction.fill) {
+				session.mu.Unlock()
+				t.Fatalf("factory=%t: class %d did not fill exactly to its limit", factory, direction.fill)
+			}
+			if !session.reservePendingLocked(direction.cost, direction.items, direction.other) {
+				session.mu.Unlock()
+				t.Fatalf("factory=%t: full class %d blocked one maximum batch of class %d", factory, direction.fill, direction.other)
+			}
+			release(direction.other, direction.cost, direction.items)
+			release(direction.fill, cost, items)
+			session.mu.Unlock()
+		}
+		session.mu.Lock()
+		pendingCost, pendingItems, upPendingCost, upPendingItems := session.pendingCost, session.pendingItems, session.upCost, session.upItems
+		session.mu.Unlock()
+		if pendingCost != 0 || pendingItems != 0 || upPendingCost != 0 || upPendingItems != 0 {
+			t.Fatalf("released budget: pending %d/%d, uplink %d/%d", pendingCost, pendingItems, upPendingCost, upPendingItems)
+		}
 	}
 }
 
 // TestManagerDirectionLimitsKeepRoomForEachDirection checks the same across
-// sessions: each direction leaves the other a quarter of the global pool.
+// sessions: each direction leaves the other a quarter of the global pool, and
+// at least one maximum batch.
 func TestManagerDirectionLimitsKeepRoomForEachDirection(t *testing.T) {
 	manager := testManager(t, testProfiles(t), nil, nil)
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
 	byteLimit, itemLimit := manager.pendingBudgetLimits(pendingUplink)
-	for _, direction := range []struct{ fill, other pendingClass }{
-		{fill: pendingUplink, other: pendingDownlink},
-		{fill: pendingDownlink, other: pendingUplink},
+	upBytes, upItems := maxUplinkBatchCharges(manager.limits)
+	downBytes, downItems, _ := pendingUplinkReserve(manager.limits)
+	for _, direction := range []struct {
+		fill, other  pendingClass
+		bytes, items int
+	}{
+		{fill: pendingUplink, other: pendingDownlink, bytes: downBytes, items: downItems},
+		{fill: pendingDownlink, other: pendingUplink, bytes: upBytes, items: upItems},
 	} {
 		bytes, items := manager.pendingRoomLocked(direction.fill)
 		if !manager.changePendingBudgetLocked(int(bytes), int(items), direction.fill) {
@@ -853,12 +869,71 @@ func TestManagerDirectionLimitsKeepRoomForEachDirection(t *testing.T) {
 			t.Fatalf("class %d exceeded its direction limit", direction.fill)
 		}
 		otherBytes, otherItems := manager.pendingRoomLocked(direction.other)
-		if otherBytes < int64(byteLimit/4) || otherItems < int64(itemLimit/4) {
-			t.Fatalf("class %d room %d/%d, want at least a quarter of %d/%d", direction.other, otherBytes, otherItems, byteLimit, itemLimit)
+		if otherBytes < int64(max(byteLimit/4, direction.bytes)) || otherItems < int64(max(itemLimit/4, direction.items)) {
+			t.Fatalf("class %d room %d/%d, want a quarter of %d/%d and at least %d/%d",
+				direction.other, otherBytes, otherItems, byteLimit, itemLimit, direction.bytes, direction.items)
 		}
 		manager.changePendingBudgetLocked(-int(bytes), -int(items), direction.fill)
 	}
 	if manager.pendingBytes != 0 || manager.pendingItems != 0 || manager.upBytes != 0 || manager.upItems != 0 {
 		t.Fatalf("released budget: pending %d/%d, uplink %d/%d", manager.pendingBytes, manager.pendingItems, manager.upBytes, manager.upItems)
 	}
+}
+
+// TestDialBackendDataWaitsForGlobalBudget checks that data that a dial backend
+// read waits for global budget that other sessions hold, instead of closing
+// its stream.
+func TestDialBackendDataWaitsForGlobalBudget(t *testing.T) {
+	profiles := testProfiles(t)
+	dialer := newPipeDialer()
+	manager := testManager(t, profiles, nil, dialer.DialContext)
+	session := createTestSession(t, manager, profiles[0]).Session
+	if _, err := session.ProcessUp(1, testFrameBatch(t, Frame{Type: FrameOpen, StreamID: 1})); err != nil {
+		t.Fatal(err)
+	}
+	peer := dialer.Peer(t)
+	defer peer.Close()
+	manager.mu.Lock()
+	bytes, items := manager.pendingRoomLocked(pendingDownlink)
+	filled := manager.changePendingBudgetLocked(int(bytes), int(items), pendingDownlink)
+	manager.mu.Unlock()
+	if !filled {
+		t.Fatal("cannot fill the global downlink")
+	}
+	if _, err := peer.Write([]byte("held")); err != nil {
+		t.Fatal(err)
+	}
+	poll := func(cursor uint64) ([]Frame, uint64) {
+		body, next, err := session.Poll(context.Background(), cursor)
+		if err != nil || len(body) == 0 {
+			return nil, next
+		}
+		frames, err := ParseBatch(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, frame := range frames {
+			if frame.Type == FrameClose {
+				t.Fatal("full global budget closed the stream")
+			}
+		}
+		return frames, next
+	}
+	frames, cursor := poll(0)
+	if len(frames) != 0 {
+		t.Fatalf("frames beyond the global budget: %v", frames)
+	}
+	manager.mu.Lock()
+	manager.changePendingBudgetLocked(-int(bytes), -int(items), pendingDownlink)
+	manager.mu.Unlock()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		frames, cursor = poll(cursor)
+		for _, frame := range frames {
+			if frame.Type == FrameData && string(frame.Payload) == "held" {
+				return
+			}
+		}
+	}
+	t.Fatal("held data not delivered after the global release")
 }

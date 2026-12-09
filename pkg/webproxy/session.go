@@ -1363,15 +1363,44 @@ func (s *Session) nextReadAllowance(streamID uint32, streamDone <-chan struct{})
 	}
 }
 
-func (s *Session) backendData(streamID uint32, data []byte) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	state := s.streams[streamID]
-	if s.closed || state == nil || len(data) == 0 || uint64(len(data)) > state.sendCredit {
-		return false
+// backendData queues data that a dial backend read within its allowance.
+// Other owners can take the session or global budget after the allowance.
+// The frame then waits for a release, as the read waits for an allowance,
+// instead of closing the stream.
+func (s *Session) backendData(streamID uint32, data []byte, streamDone <-chan struct{}) bool {
+	for {
+		s.mu.Lock()
+		state := s.streams[streamID]
+		if s.closed || state == nil || len(data) == 0 || uint64(len(data)) > state.sendCredit {
+			s.mu.Unlock()
+			return false
+		}
+		queued := s.queueFrameLocked(FrameData, streamID, data)
+		var released <-chan struct{}
+		if !queued && s.manager != nil {
+			// Wait for global releases from now on, then retry the release
+			// that came before.
+			s.manager.mu.Lock()
+			released = s.manager.pendingReleaseWaitLocked()
+			s.manager.mu.Unlock()
+			queued = s.queueFrameLocked(FrameData, streamID, data)
+		}
+		if queued {
+			state.sendCredit -= uint64(len(data))
+			s.mu.Unlock()
+			return true
+		}
+		budgetNotify := s.budgetWaitLocked()
+		s.mu.Unlock()
+		select {
+		case <-budgetNotify:
+		case <-released:
+		case <-s.done:
+			return false
+		case <-streamDone:
+			return false
+		}
 	}
-	state.sendCredit -= uint64(len(data))
-	return s.queueFrameLocked(FrameData, streamID, data)
 }
 
 func (s *Session) backendClosed(streamID uint32, backend *backendStream) {
@@ -1476,34 +1505,19 @@ func (s *Session) downPayloadLimit(limit int) int {
 }
 
 func (s *Session) uplinkPendingLimits() (int, int) {
-	reserveCost, reserveItems, _ := pendingControlReserve(s.limits)
-	if s.backendFactory != nil {
-		cost, items := backendHandoffReserve(s.limits)
-		reserveCost += cost
-		reserveItems += items
-	}
-	return subtractReserve(
-		s.limits.MaxPendingPerSession,
-		s.limits.MaxPendingItemsPerSession,
-		reserveCost,
-		reserveItems,
-	)
+	return sessionPendingBase(s.limits, s.backendFactory != nil)
 }
 
 // directionPendingLimits returns the most that carrier input may hold of the
-// uplink share, and the most that the downlink may hold of its share. The
-// downlink keeps one batch reserve against the uplink, because backends
-// answer uplink data on the downlink, but an otherwise empty session must
-// still admit one maximum uplink message. The uplink keeps one batch reserve
-// against the downlink as before. Neither direction waits for the other to
-// progress: the downlink drains as the client reads it.
+// uplink share, and the most that the downlink may hold of its share. Each
+// direction leaves the other one maximum batch, so a full downlink cannot
+// stop the next uplink message, and full carrier input cannot stop the
+// downlink. See directionReserves for small configurations.
 func (s *Session) directionPendingLimits() (upCost, upItems, downCost, downItems int) {
 	baseCost, baseItems := s.uplinkPendingLimits()
-	reserveCost, reserveItems, _ := pendingUplinkReserve(s.limits)
-	batchCost, batchItems := maxUplinkBatchCharges(s.limits)
-	upCost, upItems = subtractReserve(baseCost, baseItems,
-		min(reserveCost, max(0, baseCost-batchCost)), min(reserveItems, max(0, baseItems-batchItems)))
-	downCost, downItems = subtractReserve(baseCost, baseItems, reserveCost, reserveItems)
+	upReserveCost, downReserveCost, upReserveItems, downReserveItems := directionReserves(s.limits, baseCost, baseItems, 0, 0)
+	upCost, upItems = subtractReserve(baseCost, baseItems, upReserveCost, upReserveItems)
+	downCost, downItems = subtractReserve(baseCost, baseItems, downReserveCost, downReserveItems)
 	return upCost, upItems, downCost, downItems
 }
 
@@ -2080,7 +2094,7 @@ func (b *backendStream) readLoop(connection net.Conn) {
 			return
 		}
 		read, err := connection.Read(buffer[:allowance])
-		if read > 0 && !b.session.backendData(b.id, buffer[:read]) {
+		if read > 0 && !b.session.backendData(b.id, buffer[:read], b.ctx.Done()) {
 			return
 		}
 		if err != nil || read == 0 {

@@ -117,8 +117,9 @@ type Manager struct {
 	dials                   int
 	pendingBytes            int64
 	pendingItems            int64
-	upBytes                 int64 // uplink share of pendingBytes
-	upItems                 int64 // uplink share of pendingItems
+	upBytes                 int64         // uplink share of pendingBytes
+	upItems                 int64         // uplink share of pendingItems
+	pendingReleased         chan struct{} // closed by the next release; nil without a waiter
 	httpUpDiscards          int
 	httpUpDiscardLimit      int
 	httpUpDiscardPerSession int
@@ -584,38 +585,19 @@ func (m *Manager) changePendingBudget(byteDelta, itemDelta int, class pendingCla
 }
 
 func (m *Manager) pendingBudgetLimits(class pendingClass) (int, int) {
-	byteLimit := m.limits.MaxPendingGlobal
-	itemLimit := m.limits.MaxPendingItemsGlobal
-	if class != pendingControl {
-		reserveBytes, reserveItems, _ := pendingControlReserve(m.limits)
-		reserveBytes, _ = checkedMulInt(reserveBytes, m.limits.MaxSessions)
-		reserveItems, _ = checkedMulInt(reserveItems, m.limits.MaxSessions)
-		byteLimit -= reserveBytes
-		itemLimit -= reserveItems
-	}
-	if m.backendFactory != nil && class != pendingControl && class != pendingHandoff {
-		reserveBytes, reserveItems := backendHandoffReserve(m.limits)
-		if class == pendingBackendInput {
-			reserveBytes /= 2
-			reserveItems /= 2
-		}
-		byteLimit -= reserveBytes * m.limits.MaxSessions
-		itemLimit -= reserveItems * m.limits.MaxSessions
-	}
-	return byteLimit, itemLimit
+	return globalPendingLimits(m.limits, m.backendFactory != nil, class)
 }
 
 // directionBudgetLimits returns the most that carrier input may hold of the
 // uplink share across all sessions, and the most that the downlink may hold
-// of its share. Each direction leaves the other a quarter of the pool, but
-// never so much that an otherwise empty pool cannot admit one maximum
-// uplink message.
+// of its share. Each direction leaves the other a quarter of the pool and at
+// least one maximum batch. See directionReserves for small configurations.
 func (m *Manager) directionBudgetLimits() (upBytes, upItems, downBytes, downItems int64) {
 	byteLimit, itemLimit := m.pendingBudgetLimits(pendingUplink)
-	batchBytes, batchItems := maxUplinkBatchCharges(m.limits)
-	bytes := int64(byteLimit - min(byteLimit/4, max(0, byteLimit-batchBytes)))
-	items := int64(itemLimit - min(itemLimit/4, max(0, itemLimit-batchItems)))
-	return bytes, items, bytes, items
+	upReserveBytes, downReserveBytes, upReserveItems, downReserveItems :=
+		directionReserves(m.limits, byteLimit, itemLimit, byteLimit/4, itemLimit/4)
+	return int64(byteLimit - upReserveBytes), int64(itemLimit - upReserveItems),
+		int64(byteLimit - downReserveBytes), int64(itemLimit - downReserveItems)
 }
 
 // pendingRoomLocked is what class can reserve now across all sessions.
@@ -672,8 +654,21 @@ func (m *Manager) changePendingBudgetLocked(byteDelta, itemDelta int, class pend
 	}
 	if byteDelta < 0 || itemDelta < 0 {
 		m.signalBudgetWaitersLocked()
+		if m.pendingReleased != nil {
+			close(m.pendingReleased)
+			m.pendingReleased = nil
+		}
 	}
 	return true
+}
+
+// pendingReleaseWaitLocked returns a channel that the next release of global
+// pending budget closes.
+func (m *Manager) pendingReleaseWaitLocked() <-chan struct{} {
+	if m.pendingReleased == nil {
+		m.pendingReleased = make(chan struct{})
+	}
+	return m.pendingReleased
 }
 
 func (m *Manager) sessionFinished(key sessionBearer, session *Session, reason sessionCloseReason) {

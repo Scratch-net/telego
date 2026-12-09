@@ -349,6 +349,19 @@ func TestManagerRejectsInvalidConfigAndDuplicateCapabilities(t *testing.T) {
 		{"oversized carrier", func(config *ManagerConfig) { config.Limits.CarrierBatchBytes = maxCarrierBatchBytes + 1 }},
 		{"small global streams", func(config *ManagerConfig) { config.Limits.MaxStreams = config.Limits.MaxStreamsPerSession - 1 }},
 		{"zero timeout", func(config *ManagerConfig) { config.Timeouts.BackendDial = 0 }},
+		{"small WebSocket session budget", func(config *ManagerConfig) {
+			config.Carrier = CarrierWebSocket
+			config.Limits.MaxPendingPerSession = 6 << 20
+		}},
+		{"small WebSocket global budget", func(config *ManagerConfig) {
+			config.Carrier = CarrierWebSocketLanes
+			upCost, _ := maxUplinkBatchCharges(config.Limits)
+			downCost, _, _ := pendingUplinkReserve(config.Limits)
+			controlCost, _, _ := pendingControlReserve(config.Limits)
+			config.Limits.MaxSessions = 2
+			config.Limits.MaxPendingPerSession = upCost + downCost + controlCost
+			config.Limits.MaxPendingGlobal = upCost + downCost + 2*controlCost - 1
+		}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -360,6 +373,37 @@ func TestManagerRejectsInvalidConfigAndDuplicateCapabilities(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestManagerWebSocketBudgetHoldsOneMessageBesideOneDownlinkBatch checks the
+// boundary of the WebSocket budget rule, which HTTPS carriers do not need.
+func TestManagerWebSocketBudgetHoldsOneMessageBesideOneDownlinkBatch(t *testing.T) {
+	config := DefaultManagerConfig(testProfiles(t), "127.0.0.1:443")
+	upCost, upItems := maxUplinkBatchCharges(config.Limits)
+	downCost, downItems, _ := pendingUplinkReserve(config.Limits)
+	controlCost, controlItems, _ := pendingControlReserve(config.Limits)
+	config.Limits.MaxPendingPerSession = upCost + downCost + controlCost
+	config.Limits.MaxPendingItemsPerSession = upItems + downItems + controlItems
+	check := func(carrier CarrierMode, valid bool) {
+		t.Helper()
+		config.Carrier = carrier
+		manager, err := NewManager(config)
+		if valid != (err == nil) {
+			t.Fatalf("%s with session budget %d/%d: %v", carrier, config.Limits.MaxPendingPerSession, config.Limits.MaxPendingItemsPerSession, err)
+		}
+		if manager != nil {
+			_ = manager.Shutdown(context.Background())
+		}
+	}
+	check(CarrierWebSocket, true)
+	check(CarrierWebSocketLanes, true)
+	config.Limits.MaxPendingItemsPerSession--
+	check(CarrierWebSocket, false)
+	config.Limits.MaxPendingItemsPerSession++
+	config.Limits.MaxPendingPerSession--
+	check(CarrierWebSocketLanes, false)
+	check(CarrierHTTPS, true)
+	check(CarrierHTTPSLanes, true)
 }
 
 func TestManagerEmptyCarrierPreservesSerializedHTTPS(t *testing.T) {

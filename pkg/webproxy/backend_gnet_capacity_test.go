@@ -1,8 +1,11 @@
 package webproxy
 
 import (
+	"context"
 	"io"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/panjf2000/gnet/v2"
 	"github.com/panjf2000/gnet/v2/pkg/buffer/elastic"
@@ -210,5 +213,84 @@ func TestSocketBackendPausesForOutputCapacity(t *testing.T) {
 	_, _ = conn.input.Write(make([]byte, 101))
 	if backend.onTraffic(conn) != gnet.Close {
 		t.Fatal("oversized read did not close")
+	}
+}
+
+// TestGnetBackendPausesForSlowClient streams 12 MiB from a real backend socket
+// through a small session budget to a client that polls slowly. The backend
+// read pauses while the downlink is full, and the stream stays open.
+func TestGnetBackendPausesForSlowClient(t *testing.T) {
+	const total = 12 * 1024 * 1024
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	served := make(chan struct{})
+	defer func() { <-served }()
+	go func() {
+		defer close(served)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		chunk := make([]byte, 64*1024)
+		for sent := 0; sent < total; sent += len(chunk) {
+			if _, err := conn.Write(chunk); err != nil {
+				return
+			}
+		}
+		// Keep the stream open until the session closes it.
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	app := newHTTPTestApplicationWithConfig(t, 200*time.Millisecond, func(config *ManagerConfig) {
+		config.Backend = listener.Addr().String()
+		config.BackendFactory = GnetBackendFactory(nil)
+		config.Limits.MaxBodyBytes = 256 * 1024
+		config.Limits.CarrierBatchBytes = 256 * 1024
+		config.Limits.MaxPendingPerSession = 6 * 1024 * 1024
+	}, nil)
+	_, session, _ := createOwnerTestSession(t, app)
+	defer session.Close()
+	sequence := uint64(1)
+	if _, err := session.ProcessUp(sequence, testFrameBatch(t, Frame{Type: FrameOpen, StreamID: 1})); err != nil {
+		t.Fatal(err)
+	}
+	cursor, received := uint64(0), 0
+	deadline := time.Now().Add(20 * time.Second)
+	for received < total && time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		body, next, err := session.Poll(ctx, cursor)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			t.Fatalf("poll: %v", err)
+		}
+		cursor = next
+		frames, err := ParseBatch(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := 0
+		for _, frame := range frames {
+			switch frame.Type {
+			case FrameData:
+				got += len(frame.Payload)
+			case FrameClose:
+				t.Fatalf("stream closed after %d bytes", received)
+			}
+		}
+		received += got
+		if got != 0 {
+			window, _ := WindowPayload(uint32(got))
+			sequence++
+			if _, err := session.ProcessUp(sequence, testFrameBatch(t, Frame{Type: FrameWindow, StreamID: 1, Payload: window})); err != nil {
+				t.Fatalf("window: %v", err)
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if received != total {
+		t.Fatalf("received %d of %d", received, total)
 	}
 }
