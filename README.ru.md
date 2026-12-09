@@ -325,7 +325,7 @@ sudo systemctl enable --now telego-synlimit@443.service
 
 ### Из исходников
 
-Для сборки нужны Go 1.27.4 или новее и полный репозиторий, включая `third_party/gnet`.
+Для сборки нужны Go 1.27.5 или новее и полный репозиторий, включая `third_party/gnet`.
 
 ```bash
 git clone https://github.com/Scratch-net/telego.git
