@@ -16,6 +16,10 @@ func TestStreamHistoryGrowthIsChargedToSessionBudget(t *testing.T) {
 	manager := testManager(t, profiles, func(config *ManagerConfig) {
 		config.Limits.MaxStreamsPerSession = 1
 		config.Limits.MaxPendingPerSession = budget
+		// Small bodies keep one maximum upload within the small budget. The
+		// OPEN batch below needs 2 KiB.
+		config.Limits.MaxBodyBytes = 4096
+		config.Limits.CarrierBatchBytes = 4096
 	}, func(context.Context, string, string) (net.Conn, error) {
 		return nil, errors.New("test backend unavailable")
 	})

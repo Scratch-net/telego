@@ -111,10 +111,9 @@ func TestHTTPNginxBufferedAdmissionRejection(t *testing.T) {
 	if os.Getenv("TELEGO_TEST_NGINX_UPLOAD_REJECTION") != "1" {
 		t.Skip("run make test-web-nginx for the isolated Nginx integration gate")
 	}
-	app := newHTTPTestApplicationWithConfig(t, 100*time.Millisecond, func(config *ManagerConfig) {
-		config.Limits.MaxPendingPerSession = 200 * 1024
-	}, nil)
+	app := newHTTPTestApplicationWithConfig(t, 100*time.Millisecond, nil, nil)
 	created := createTestSession(t, app.manager, app.profiles[0])
+	fillUploadRoom(t, created.Session)
 	address, directory := startHTTPNginxTestProxy(t, app)
 	client := &http.Client{Timeout: 10 * time.Second}
 	body := bytes.Repeat([]byte{0xff}, maxCarrierBatchBytes)

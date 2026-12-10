@@ -15,12 +15,23 @@ import (
 
 func rejectedUploadApplication(t *testing.T, bodyTimeout time.Duration) *httpTestApplication {
 	t.Helper()
-	return newHTTPTestApplicationWithConfig(t, time.Second, func(config *ManagerConfig) {
-		config.Limits.MaxPendingPerSession = 200 * 1024
-	}, func(config *HTTPServerConfig) {
+	return newHTTPTestApplicationWithConfig(t, time.Second, nil, func(config *HTTPServerConfig) {
 		config.BodyTimeout = bodyTimeout
 		config.WriteTimeout = time.Second
 	})
+}
+
+// fillUploadRoom makes other uplink data take the carrier input room of
+// session, so that an upload gets 503 now, and returns the charge.
+func fillUploadRoom(t *testing.T, session *Session) int64 {
+	t.Helper()
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	room, _ := session.pendingRoomLocked(pendingUplink)
+	if room <= 0 || !session.reservePendingLocked(room, 0, pendingUplink) {
+		t.Fatalf("cannot fill carrier input room %d", room)
+	}
+	return int64(room)
 }
 
 func waitRejectedUploadPermits(t *testing.T, session *Session, local, global int) {
@@ -37,10 +48,11 @@ func waitRejectedUploadPermits(t *testing.T, session *Session, local, global int
 func TestHTTPRejectedUploadStreamsAfterImmediate503(t *testing.T) {
 	app := rejectedUploadApplication(t, time.Second)
 	created := createTestSession(t, app.manager, app.profiles[0])
+	filler := fillUploadRoom(t, created.Session)
 	connection := conveyorHTTPUp(t, app, created.Token, 1, maxCarrierBatchBytes, nil)
 	conveyorHTTPAck(t, connection, 503, 0)
 	waitRejectedUploadPermits(t, created.Session, 1, 1)
-	if capacity := app.manager.Capacity(); capacity.PendingBytes != 0 || capacity.PendingItems != 0 {
+	if capacity := app.manager.Capacity(); capacity.PendingBytes != filler || capacity.PendingItems != 0 {
 		t.Fatalf("rejected headers reserved queue capacity: %+v", capacity)
 	}
 	if _, err := io.Copy(connection, bytes.NewReader(bytes.Repeat([]byte{0xff}, maxCarrierBatchBytes))); err != nil {
@@ -50,7 +62,7 @@ func TestHTTPRejectedUploadStreamsAfterImmediate503(t *testing.T) {
 		t.Fatalf("discarded body did not end with a clean close: %v", err)
 	}
 	waitRejectedUploadPermits(t, created.Session, 0, 0)
-	if capacity := app.manager.Capacity(); capacity.PendingBytes != 0 || capacity.PendingItems != 0 {
+	if capacity := app.manager.Capacity(); capacity.PendingBytes != filler || capacity.PendingItems != 0 {
 		t.Fatalf("discarded body acquired queue storage: %+v", capacity)
 	}
 }
@@ -58,6 +70,7 @@ func TestHTTPRejectedUploadStreamsAfterImmediate503(t *testing.T) {
 func TestHTTPRejectedUploadKeepsFixedDeadline(t *testing.T) {
 	app := rejectedUploadApplication(t, 80*time.Millisecond)
 	created := createTestSession(t, app.manager, app.profiles[0])
+	fillUploadRoom(t, created.Session)
 	connection := conveyorHTTPUp(t, app, created.Token, 1, maxCarrierBatchBytes, nil)
 	conveyorHTTPAck(t, connection, 503, 0)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -98,6 +111,7 @@ func TestHTTPRejectedUploadPermitReleaseOnLifecycle(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			app := rejectedUploadApplication(t, time.Second)
 			created := createTestSession(t, app.manager, app.profiles[0])
+			filler := fillUploadRoom(t, created.Session)
 			connection := conveyorHTTPUp(t, app, created.Token, 1, maxCarrierBatchBytes, []byte("partial"))
 			conveyorHTTPAck(t, connection, 503, 0)
 			waitRejectedUploadPermits(t, created.Session, 1, 1)
@@ -114,7 +128,11 @@ func TestHTTPRejectedUploadPermitReleaseOnLifecycle(t *testing.T) {
 			}
 			_ = connection.Close()
 			waitRejectedUploadPermits(t, created.Session, 0, 0)
-			if capacity := app.manager.Capacity(); capacity.PendingBytes != 0 || capacity.PendingItems != 0 {
+			// Only the filler remains, until the session closes.
+			if mode == "session close" {
+				filler = 0
+			}
+			if capacity := app.manager.Capacity(); capacity.PendingBytes != filler || capacity.PendingItems != 0 {
 				t.Fatalf("discard lifecycle changed queue capacity: %+v", capacity)
 			}
 		})

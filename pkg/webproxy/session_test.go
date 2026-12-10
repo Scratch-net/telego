@@ -353,14 +353,8 @@ func TestSessionStreamDialAndPendingLimits(t *testing.T) {
 
 	t.Run("atomic uplink backpressure", func(t *testing.T) {
 		manager := testManager(t, profiles, func(config *ManagerConfig) {
-			config.Limits.CarrierBatchBytes = 512
-			config.Limits.MaxBodyBytes = 1024
 			config.Limits.MaxStreamsPerSession = 1
 			config.Limits.MaxClosedStreamIDs = 2
-			config.Limits.MaxPendingPerSession = 6000
-			config.Limits.MaxPendingGlobal = 12000
-			config.Limits.MaxPendingItemsPerSession = 100
-			config.Limits.MaxPendingItemsGlobal = 200
 			config.Limits.MaxSessions = 1
 			config.Limits.MaxStreams = 1
 			config.Limits.MaxBackendDialsInFlight = 1
@@ -368,6 +362,16 @@ func TestSessionStreamDialAndPendingLimits(t *testing.T) {
 			return nil, errors.New("dial failed")
 		})
 		session := createTestSession(t, manager, profiles[0]).Session
+		// Other uplink data leaves less carrier input room than the batch
+		// needs.
+		session.mu.Lock()
+		room, _ := session.pendingRoomLocked(pendingUplink)
+		filler := room - 512
+		filled := session.reservePendingLocked(filler, 0, pendingUplink)
+		session.mu.Unlock()
+		if !filled {
+			t.Fatal("cannot fill carrier input")
+		}
 		body := testFrameBatch(t,
 			Frame{Type: FrameOpen, StreamID: 1},
 			Frame{Type: FrameData, StreamID: 1, Payload: bytes.Repeat([]byte{1}, 1000)},
@@ -375,7 +379,7 @@ func TestSessionStreamDialAndPendingLimits(t *testing.T) {
 		if _, err := session.ProcessUp(1, body); !errors.Is(err, ErrBackpressure) {
 			t.Fatalf("oversized pending batch error = %v", err)
 		}
-		if capacity := manager.Capacity(); capacity.Streams != 0 || capacity.PendingBytes != 0 || capacity.PendingItems != 0 {
+		if capacity := manager.Capacity(); capacity.Streams != 0 || capacity.PendingBytes != int64(filler) || capacity.PendingItems != 0 {
 			t.Fatalf("backpressured batch mutated capacity: %+v", capacity)
 		}
 		if session.usedStreams.Contains(1) {
@@ -389,14 +393,7 @@ func TestSessionStreamDialAndPendingLimits(t *testing.T) {
 	t.Run("global pending", func(t *testing.T) {
 		dialer := newPipeDialer()
 		manager := testManager(t, profiles, func(config *ManagerConfig) {
-			config.Limits.CarrierBatchBytes = 512
-			config.Limits.MaxBodyBytes = 1024
 			config.Limits.MaxStreamsPerSession = 1
-			// The control reserve includes one batch of sent control bytes.
-			config.Limits.MaxPendingPerSession = 8000 + 512
-			config.Limits.MaxPendingGlobal = 11000 + 2*512
-			config.Limits.MaxPendingItemsPerSession = 100
-			config.Limits.MaxPendingItemsGlobal = 100
 			config.Limits.MaxSessions = 2
 			config.Limits.MaxStreams = 2
 			config.Limits.MaxBackendDialsInFlight = 2
@@ -412,6 +409,15 @@ func TestSessionStreamDialAndPendingLimits(t *testing.T) {
 		}
 		peer := dialer.Peer(t)
 		defer peer.Close()
+		// Other sessions take the rest of the global carrier input room.
+		manager.mu.Lock()
+		room, _ := manager.pendingRoomLocked(pendingUplink)
+		filled := manager.changePendingBudgetLocked(pendingCharge{class: pendingUplink, cost: int(room)})
+		manager.mu.Unlock()
+		if !filled {
+			t.Fatal("cannot fill the global carrier input room")
+		}
+		defer manager.changePendingBudget(pendingCharge{class: pendingUplink, cost: -int(room)})
 		if _, err := second.ProcessUp(1, batch); !errors.Is(err, ErrBackpressure) {
 			t.Fatalf("second global-pending batch error = %v", err)
 		}
@@ -860,16 +866,19 @@ func TestDialBackendDataWaitsForGlobalBudget(t *testing.T) {
 // most what the global downlink can ever hold, so its data never waits for a
 // release that cannot come.
 func TestDialBackendReadFitsGlobalCapacity(t *testing.T) {
-	const capacity = 50_000
 	profiles := testProfiles(t)
 	dialer := newPipeDialer()
 	manager := testManager(t, profiles, func(config *ManagerConfig) {
+		// Small bodies keep one maximum upload small, so that the global
+		// downlink capacity can be smaller than one backend read.
+		config.Limits.MaxBodyBytes = 1024
+		config.Limits.CarrierBatchBytes = 1024
 		controlCost, _, _ := pendingControlReserve(config.Limits)
-		config.Limits.MaxPendingGlobal = controlCost*config.Limits.MaxSessions + capacity
+		config.Limits.MaxPendingGlobal = controlCost*config.Limits.MaxSessions + 100_000
 		config.Limits.MaxPendingPerSession = config.Limits.MaxPendingGlobal
 	}, dialer.DialContext)
-	if bytes, _ := manager.pendingCapacity(pendingDownlink); bytes != capacity {
-		t.Fatalf("global downlink capacity = %d, want %d", bytes, capacity)
+	if bytes, _ := manager.pendingCapacity(pendingDownlink); bytes >= RelayDataChunk {
+		t.Fatalf("global downlink capacity = %d, want less than one read %d", bytes, RelayDataChunk)
 	}
 	session := createTestSession(t, manager, profiles[0]).Session
 	if _, err := session.ProcessUp(1, testFrameBatch(t, Frame{Type: FrameOpen, StreamID: 1})); err != nil {
@@ -918,7 +927,7 @@ var budgetWalkConfigs = []struct {
 	{name: "default factory", factory: true},
 	{name: "small factory", factory: true, mutate: func(config *ManagerConfig) {
 		config.Limits.MaxStreamsPerSession = 2
-		config.Limits.MaxPendingPerSession = 128 << 10
+		config.Limits.MaxPendingPerSession = 320 << 10
 		config.Limits.MaxBodyBytes = 4096
 		config.Limits.CarrierBatchBytes = 4096
 	}},

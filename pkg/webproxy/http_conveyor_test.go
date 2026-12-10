@@ -206,8 +206,9 @@ func TestHTTPConveyorGlobalStagingTransfersApplyCapacity(t *testing.T) {
 }
 
 func TestHTTPConveyorReservesBeforeReadingBody(t *testing.T) {
-	application := newHTTPTestApplicationWithConfig(t, 100*time.Millisecond, func(c *ManagerConfig) { c.Limits.MaxPendingPerSession = 200 * 1024 }, nil)
+	application := newHTTPTestApplicationWithConfig(t, 100*time.Millisecond, nil, nil)
 	created := createTestSession(t, application.manager, application.profiles[0])
+	filler := fillUploadRoom(t, created.Session)
 	connection := dialHTTPTest(t, application.address)
 	defer connection.Close()
 	raw := "POST /api/v1/up HTTP/1.1\r\nHost: proxy.example.com\r\nAuthorization: Bearer " + created.Token + "\r\nContent-Type: application/octet-stream\r\nContent-Length: 2097152\r\nX-Up-Seq: 1\r\n\r\n"
@@ -225,7 +226,7 @@ func TestHTTPConveyorReservesBeforeReadingBody(t *testing.T) {
 	if response.StatusCode != 503 || response.Header.Get(FallbackClassificationHeader) != "" {
 		t.Fatalf("admission status=%d", response.StatusCode)
 	}
-	if capacity := application.manager.Capacity(); capacity.PendingBytes != 0 || capacity.PendingItems != 0 {
+	if capacity := application.manager.Capacity(); capacity.PendingBytes != filler || capacity.PendingItems != 0 {
 		t.Fatalf("rejected body ownership=%+v", capacity)
 	}
 }

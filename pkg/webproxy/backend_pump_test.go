@@ -134,7 +134,7 @@ func TestOwnerBackendPartialWriteRetainsBudgetUntilOwnerClose(t *testing.T) {
 	app := newHTTPTestApplicationWithConfig(t, time.Second, func(config *ManagerConfig) {
 		config.Limits.MaxStreamsPerSession = 2
 		config.Limits.MaxSessions = 2
-		config.Limits.MaxPendingPerSession = 128 * 1024
+		config.Limits.MaxPendingPerSession = 320 * 1024
 		config.Limits.MaxPendingGlobal = 1024 * 1024
 		config.Limits.MaxBodyBytes = 4096
 		config.Limits.CarrierBatchBytes = 4096
@@ -460,7 +460,7 @@ func TestOwnerBackendDirectionalHandoffReserves(t *testing.T) {
 	app := newHTTPTestApplicationWithConfig(t, time.Second, func(config *ManagerConfig) {
 		config.Limits.MaxStreamsPerSession = 2
 		config.Limits.MaxSessions = 2
-		config.Limits.MaxPendingPerSession = 128 * 1024
+		config.Limits.MaxPendingPerSession = 320 * 1024
 		config.Limits.MaxPendingGlobal = 1024 * 1024
 		config.Limits.MaxBodyBytes = 4096
 		config.Limits.CarrierBatchBytes = 4096

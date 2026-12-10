@@ -215,6 +215,17 @@ func validateManagerConfig(config ManagerConfig) error {
 		sessionMinimum.cost[pendingBackendInput] <= queueItemCost || sessionMinimum.items[pendingBackendInput] < 1) {
 		return fmt.Errorf("%w: backend handoff reserve cannot hold one data frame and one backend write", ErrInvalidManagerConfig)
 	}
+	if !config.Carrier.usesWebSocket() {
+		// An HTTP upload prepays its worst case before the body arrives. If
+		// carrier input could never hold one maximum upload, the client
+		// would get 503 for it forever.
+		uploadCost, uploadItems := maxHTTPUploadCharges(limits)
+		sessionCost, sessionItems := classCapacity(limits.MaxPendingPerSession, limits.MaxPendingItemsPerSession, sessionMinimum, pendingUplink)
+		globalCost, globalItems := classCapacity(limits.MaxPendingGlobal, limits.MaxPendingItemsGlobal, globalMinimum, pendingUplink)
+		if min(sessionCost, globalCost) < uploadCost || min(sessionItems, globalItems) < uploadItems {
+			return fmt.Errorf("%w: HTTPS pending limits cannot hold one maximum upload", ErrInvalidManagerConfig)
+		}
+	}
 	if config.Carrier.usesWebSocket() {
 		// The first frame of a fragmented message prepays a maximum
 		// message. Without room for it beside one downlink batch, a
@@ -284,6 +295,16 @@ func pendingControlReserve(limits Limits) (int, int, bool) {
 	// response can append up to one batch of them.
 	cost, ok = checkedAddInt(cost, min(MaxBatchFrames*(FrameHeaderSize+4), limits.CarrierBatchBytes))
 	return cost, items, ok
+}
+
+// maxHTTPUploadCharges is what the next HTTP upload in sequence reserves at
+// most: its body and queue item, and with an empty application pool the
+// application prepay of a maximum body, one queue item for each possible
+// frame. See Session.reserveHTTPUp.
+func maxHTTPUploadCharges(limits Limits) (int, int) {
+	maxBody := min(limits.MaxBodyBytes, maxCarrierBatchBytes)
+	applyItems := min(maxBody/FrameHeaderSize, MaxBatchFrames)
+	return 2*maxBody + (1+applyItems)*queueItemCost, 1 + applyItems
 }
 
 func pendingUplinkReserve(limits Limits) (int, int, bool) {

@@ -349,6 +349,14 @@ func TestManagerRejectsInvalidConfigAndDuplicateCapabilities(t *testing.T) {
 		{"oversized carrier", func(config *ManagerConfig) { config.Limits.CarrierBatchBytes = maxCarrierBatchBytes + 1 }},
 		{"small global streams", func(config *ManagerConfig) { config.Limits.MaxStreams = config.Limits.MaxStreamsPerSession - 1 }},
 		{"zero timeout", func(config *ManagerConfig) { config.Timeouts.BackendDial = 0 }},
+		{"HTTPS budget without one maximum upload", func(config *ManagerConfig) {
+			config.Limits.MaxPendingPerSession = 200 << 10
+		}},
+		{"HTTPS items without one maximum upload", func(config *ManagerConfig) {
+			config.Limits.MaxBodyBytes = 64 << 10
+			config.Limits.CarrierBatchBytes = 64 << 10
+			config.Limits.MaxPendingItemsPerSession = 2048
+		}},
 		{"handoff reserve without a data frame", func(config *ManagerConfig) {
 			controlCost, _, _ := pendingControlReserve(config.Limits)
 			config.BackendFactory = func(BackendOpenOptions) (Backend, error) { return nil, ErrClosed }

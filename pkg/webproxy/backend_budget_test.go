@@ -55,10 +55,12 @@ func (o *budgetTestOwner) next(t *testing.T) {
 }
 
 type budgetTestFixture struct {
-	manager  *Manager
-	owners   []*budgetTestOwner
-	sessions []*Session
-	opened   chan *ownerProbeBackend
+	// fillClass is the class whose global room fillGlobal took last.
+	fillClass pendingClass
+	manager   *Manager
+	owners    []*budgetTestOwner
+	sessions  []*Session
+	opened    chan *ownerProbeBackend
 }
 
 func newBudgetTestFixture(t *testing.T, count int, mutate ...func(*ManagerConfig)) *budgetTestFixture {
@@ -67,8 +69,9 @@ func newBudgetTestFixture(t *testing.T, count int, mutate ...func(*ManagerConfig
 	config := DefaultManagerConfig(testProfiles(t), "")
 	config.Limits.MaxSessions = count
 	config.Limits.MaxStreamsPerSession = 2
-	config.Limits.MaxPendingPerSession = 128 << 10
-	config.Limits.MaxPendingGlobal = max(128<<10, count*(64<<10))
+	// The smallest budgets that still hold one maximum HTTP upload.
+	config.Limits.MaxPendingPerSession = 320 << 10
+	config.Limits.MaxPendingGlobal = count * (320 << 10)
 	config.Limits.MaxBodyBytes = 4096
 	config.Limits.CarrierBatchBytes = 4096
 	config.BackendFactory = ownerProbeFactory(x.opened, RelayDataChunk, false)
@@ -129,10 +132,18 @@ func (x *budgetTestFixture) fillGlobal(t *testing.T, class pendingClass) int {
 		}
 	}
 	x.manager.mu.Lock()
+	defer x.manager.mu.Unlock()
+	x.fillClass = class
 	bytes, _ := x.manager.pendingRoomLocked(class)
+	if !sessionReservedClass(class) {
+		// Other sessions also take the global minimum of a shared class.
+		if !x.manager.changePendingBudgetLocked(pendingCharge{class: class, cost: int(bytes)}) {
+			t.Fatalf("cannot fill the global room %d of class %d", bytes, class)
+		}
+		return int(bytes)
+	}
 	bytes -= int64(max(0, x.manager.minimums.cost[class]-x.manager.usage.cost[class]))
-	x.manager.mu.Unlock()
-	x.holdGlobal(int(bytes), 0)
+	x.manager.pendingBytes += bytes
 	return int(bytes)
 }
 
@@ -154,6 +165,7 @@ func useSessionMinimum(t *testing.T, session *Session, class pendingClass) {
 func (x *budgetTestFixture) holdGlobal(cost, items int) {
 	x.manager.mu.Lock()
 	defer x.manager.mu.Unlock()
+	x.fillClass = pendingBackendInput
 	x.manager.pendingBytes += int64(cost)
 	x.manager.pendingItems += int64(items)
 }
@@ -165,6 +177,10 @@ func (x *budgetTestFixture) releaseGlobal(cost int) {
 func (x *budgetTestFixture) releaseGlobalItems(cost, items int) {
 	x.manager.mu.Lock()
 	defer x.manager.mu.Unlock()
+	if !sessionReservedClass(x.fillClass) {
+		x.manager.changePendingBudgetLocked(pendingCharge{class: x.fillClass, cost: -cost, items: -items})
+		return
+	}
 	x.manager.changePendingBudgetLocked(pendingCharge{
 		class: pendingBackendInput, cost: -cost, items: -items, overCost: -cost, overItems: -items,
 	})
@@ -322,7 +338,7 @@ func TestBackendGlobalBudgetRejectedOwnerDoesNotBlockOtherWaiter(t *testing.T) {
 func TestBackendGlobalOutputBudgetRegistersAndNotifies(t *testing.T) {
 	x := newBudgetTestFixture(t, 2, func(config *ManagerConfig) {
 		config.Limits.MaxPendingPerSession = 512 << 10
-		config.Limits.MaxPendingGlobal = 512 << 10
+		config.Limits.MaxPendingGlobal = 1 << 20
 	})
 	if _, err := x.sessions[1].ProcessUp(1, testFrameBatch(t, Frame{Type: FrameOpen, StreamID: 1})); err != nil {
 		t.Fatal(err)
@@ -375,7 +391,7 @@ func TestBackendGlobalHandoffReleaseResumesDownlink(t *testing.T) {
 	payload := bytes.Repeat([]byte{42}, 3000)
 	x := newBudgetTestFixture(t, 2, func(config *ManagerConfig) {
 		config.Limits.MaxPendingPerSession = 512 << 10
-		config.Limits.MaxPendingGlobal = 512 << 10
+		config.Limits.MaxPendingGlobal = 1 << 20
 		config.BackendFactory = func(options BackendOpenOptions) (Backend, error) {
 			backend := &budgetReadProbe{ownerProbeBackend: &ownerProbeBackend{options: options}}
 			if err := options.Owner.Execute(t.Context(), gnet.RunnableFunc(func(context.Context) error {
