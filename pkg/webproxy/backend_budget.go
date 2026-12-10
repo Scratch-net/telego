@@ -17,9 +17,12 @@ type backendBudgetKey struct {
 	class   pendingClass
 }
 
+// backendBudgetWait keeps the charge of a failed reservation, with the split
+// of the session at that time. Releases of the same session are retried by
+// its own pump, so the split can only be stale for a later session release.
 type backendBudgetWait struct {
-	key         backendBudgetKey
-	cost, items int
+	key    backendBudgetKey
+	charge pendingCharge
 }
 
 type backendBudgetWake struct {
@@ -29,30 +32,29 @@ type backendBudgetWake struct {
 
 // The failed reservation and waiter registration share manager.mu. A release
 // cannot pass between them and lose the only notification of usable capacity.
-func (m *Manager) reserveBackendPending(backend *backendStream, cost, items int, class pendingClass) bool {
+func (m *Manager) reserveBackendPending(backend *backendStream, charge pendingCharge) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	key := backendBudgetKey{backend: backend, class: class}
-	if m.changePendingBudgetLocked(cost, items, class) {
+	key := backendBudgetKey{backend: backend, class: charge.class}
+	if m.changePendingBudgetLocked(charge) {
 		m.removeBudgetWaiterLocked(key)
 		return true
 	}
 	if m.closed || backend.ctx.Err() != nil {
 		return false
 	}
-	byteCapacity, itemCapacity := m.pendingCapacity(class)
-	if int64(cost) > byteCapacity || int64(items) > itemCapacity {
+	byteCapacity, itemCapacity := m.pendingCapacity(charge.class)
+	if int64(charge.cost) > byteCapacity || int64(charge.items) > itemCapacity {
 		return false
 	}
 	if entry := m.budgetWaiters[key]; entry != nil {
-		waiter := entry.Value.(*backendBudgetWait)
-		waiter.cost, waiter.items = cost, items
+		entry.Value.(*backendBudgetWait).charge = charge
 		return false
 	}
 	if m.budgetWaiters == nil {
 		m.budgetWaiters = make(map[backendBudgetKey]*list.Element)
 	}
-	m.budgetWaiters[key] = m.budgetQueue.PushBack(&backendBudgetWait{key: key, cost: cost, items: items})
+	m.budgetWaiters[key] = m.budgetQueue.PushBack(&backendBudgetWait{key: key, charge: charge})
 	return false
 }
 
@@ -93,7 +95,7 @@ func (m *Manager) wakeBudgetWaiter() {
 		if blocked[waiter.key.class] {
 			continue
 		}
-		if !m.fitsPendingLocked(waiter.key.class, int64(waiter.cost), int64(waiter.items)) {
+		if !m.fitsPendingLocked(waiter.charge) {
 			blocked[waiter.key.class] = true
 			continue
 		}

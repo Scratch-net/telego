@@ -63,7 +63,7 @@ func TestHTTPOrdinaryFourBatchWindowExactAccounting(t *testing.T) {
 	}
 	if !admitted {
 		created.Session.mu.Lock()
-		bytesLimit, itemsLimit := created.Session.uplinkPendingLimits()
+		bytesLimit, itemsLimit := created.Session.pendingRoomLocked(pendingUplink)
 		created.Session.mu.Unlock()
 		t.Fatalf("ordinary W4 fourth single-DATA body rejected: capacity=%+v uplink-bytes=%d uplink-items=%d; four pessimistic reservations=%d items", manager.Capacity(), bytesLimit, itemsLimit, httpUpWindow*(MaxBatchFrames+1))
 	}
@@ -153,11 +153,7 @@ func TestHTTPApplicationDoesNotRecycleProtectedCapacity(t *testing.T) {
 			if !session.reservePendingLocked(queueItemCost, 1, class) {
 				t.Fatal("cannot acquire protected test allocation")
 			}
-			if isUplinkPendingClass(class) {
-				session.releaseUpPendingLocked(queueItemCost, 1)
-			} else {
-				session.releasePendingLocked(queueItemCost, 1)
-			}
+			session.releasePendingLocked(class, queueItemCost, 1)
 			if session.httpApplication.cost != before.cost || session.httpApplication.items != before.items {
 				t.Fatal("protected release became ordinary application credit")
 			}

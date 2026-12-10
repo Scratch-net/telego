@@ -530,7 +530,7 @@ func fillUplinkBudget(t *testing.T, session *Session) func() {
 		session.mu.Lock()
 		defer session.mu.Unlock()
 		if !session.closed {
-			session.releaseUpPendingLocked(fill, 0)
+			session.releasePendingLocked(pendingUplink, fill, 0)
 		}
 	}
 }
@@ -541,12 +541,15 @@ func fillGlobalUplinkBudget(t *testing.T, manager *Manager) {
 	t.Helper()
 	manager.mu.Lock()
 	bytes, items := manager.pendingRoomLocked(pendingUplink)
-	ok := bytes >= 0 && items >= 0 && manager.changePendingBudgetLocked(int(bytes), int(items), pendingUplink)
+	ok := bytes >= 0 && items >= 0 &&
+		manager.changePendingBudgetLocked(pendingCharge{class: pendingUplink, cost: int(bytes), items: int(items)})
 	manager.mu.Unlock()
 	if !ok {
 		t.Fatalf("cannot fill global uplink room: bytes=%d items=%d", bytes, items)
 	}
-	t.Cleanup(func() { manager.changePendingBudget(-int(bytes), -int(items), pendingUplink) })
+	t.Cleanup(func() {
+		manager.changePendingBudget(pendingCharge{class: pendingUplink, cost: -int(bytes), items: -int(items)})
+	})
 }
 
 // TestWebSocketBudgetWaitResumesReadsAfterAnyAdmission checks that a held
@@ -614,7 +617,7 @@ func TestWebSocketFragmentedMessagePrepaysWorstCase(t *testing.T) {
 	}
 	worstCost, _, _, _ := session.webSocketInputCharges(f.transport.decoderOwnedLimit)
 	session.mu.Lock()
-	upCost := session.upCost
+	upCost := session.usage.cost[pendingUplink]
 	session.mu.Unlock()
 	if upCost < worstCost {
 		t.Fatalf("first fragment prepaid %d, want at least %d", upCost, worstCost)
@@ -921,7 +924,7 @@ func TestWebSocketFragmentedMessageStartsBesideFullDownlink(t *testing.T) {
 	}
 	f.finishUplink()
 	session.mu.Lock()
-	session.releasePendingLocked(cost, items)
+	session.releasePendingLocked(pendingDownlink, cost, items)
 	session.mu.Unlock()
 }
 

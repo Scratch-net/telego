@@ -211,10 +211,17 @@ func TestSocketBackendPausesForOutputCapacity(t *testing.T) {
 	if n, err := backend.TryRead(make([]byte, 80)); n != 80 || err != nil {
 		t.Fatalf("read = %d, %v", n, err)
 	}
-	// A read that exceeds all output capacity can never fit.
+	// A read larger than all output capacity is taken in parts.
 	_, _ = conn.input.Write(make([]byte, 101))
-	if backend.onTraffic(conn) != gnet.Close {
-		t.Fatal("oversized read did not close")
+	if backend.onTraffic(conn) != gnet.None || backend.outputBytes != 100 || conn.input.Buffered() != 1 || conn.pauses != 4 {
+		t.Fatalf("oversized read: output=%d retained=%d pauses=%d", backend.outputBytes, conn.input.Buffered(), conn.pauses)
+	}
+	if n, err := backend.TryRead(make([]byte, 100)); n != 100 || err != nil {
+		t.Fatalf("read = %d, %v", n, err)
+	}
+	backend.retryOutput()
+	if backend.onTraffic(conn) != gnet.None || backend.outputBytes != 1 || conn.input.Buffered() != 0 {
+		t.Fatalf("rest of the oversized read: output=%d retained=%d", backend.outputBytes, conn.input.Buffered())
 	}
 }
 
@@ -297,131 +304,234 @@ func TestGnetBackendPausesForSlowClient(t *testing.T) {
 	}
 }
 
-// TestGnetAppliedUplinkReachesBackendBesideFullDownlink lets partly moved
-// output chunks of many streams take the downlink over its limit, and holds
-// the carrier input room, as the prepay of a fragmented WebSocket message
-// does. Uplink data that the session already applied must still reach the
-// backend, because backend input keeps its headroom.
-func TestGnetAppliedUplinkReachesBackendBesideFullDownlink(t *testing.T) {
-	const streams, grant = 24, 60_000
+// gnetBackendServer accepts backend streams for a test. Every stream counts
+// what it receives. Once start closes, each stream except the gated one
+// sends 2.7 MB and then stays open until the test ends.
+type gnetBackendServer struct {
+	listener           net.Listener
+	accepted, received atomic.Int64
+	gatedReceived      atomic.Int64
+	start, done        chan struct{}
+	served             sync.WaitGroup
+}
+
+func newGnetBackendServer(t *testing.T, gatedIndex int64) *gnetBackendServer {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var received, accepted atomic.Int64
-	start, done := make(chan struct{}), make(chan struct{})
-	var served sync.WaitGroup
+	server := &gnetBackendServer{listener: listener, start: make(chan struct{}), done: make(chan struct{})}
 	t.Cleanup(func() {
-		close(done)
+		close(server.done)
 		_ = listener.Close()
-		served.Wait()
+		server.served.Wait()
 	})
-	served.Go(func() {
+	server.served.Go(func() {
 		for {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			accepted.Add(1)
-			served.Go(func() {
+			index := server.accepted.Add(1)
+			server.served.Go(func() {
 				buffer := make([]byte, 64*1024)
 				for {
 					n, err := conn.Read(buffer)
-					received.Add(int64(n))
+					server.received.Add(int64(n))
+					if index == gatedIndex {
+						server.gatedReceived.Add(int64(n))
+					}
 					if err != nil {
 						return
 					}
 				}
 			})
-			served.Go(func() {
+			server.served.Go(func() {
 				defer conn.Close()
 				select {
-				case <-start:
-				case <-done:
+				case <-server.start:
+				case <-server.done:
 					return
 				}
-				chunk := make([]byte, 900_000)
-				for range 3 {
-					if _, err := conn.Write(chunk); err != nil {
-						return
+				if index != gatedIndex {
+					chunk := make([]byte, 900_000)
+					for range 3 {
+						if _, err := conn.Write(chunk); err != nil {
+							return
+						}
 					}
 				}
-				<-done
+				<-server.done
 			})
 		}
 	})
-	app := newHTTPTestApplicationWithConfig(t, 200*time.Millisecond, func(config *ManagerConfig) {
-		config.Backend = listener.Addr().String()
-		config.BackendFactory = GnetBackendFactory(nil)
-		config.Carrier = CarrierWebSocket
-	}, nil)
-	_, session, _ := createOwnerTestSession(t, app)
-	defer session.Close()
+	return server
+}
+
+// waitDownlinkFilled waits until backend output fills the downlink of
+// session, then grants credit to every stream and waits until the pump
+// cannot move more: the handoff room is below one frame, or no stream has
+// both credit and unread output. Output admission is first come, so some
+// backends may have no output; the client reads nothing in these tests.
+func waitDownlinkFilled(t *testing.T, session *Session, streams []uint32, credit uint32) {
+	t.Helper()
+	oneRead := RelayDataChunk + queueItemCost
+	eventually(t, 10*time.Second, func() bool {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		room, _ := session.pendingRoomLocked(pendingDownlink)
+		return room < oneRead
+	})
 	var frames []Frame
-	for id := uint32(1); id <= streams; id++ {
-		frames = append(frames, Frame{Type: FrameOpen, StreamID: id})
-	}
-	if _, err := session.ProcessUp(1, testFrameBatch(t, frames...)); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, 3*time.Second, func() bool { return accepted.Load() == streams })
-	session.mu.Lock()
-	for _, state := range session.streams {
-		state.sendCredit = 0
-	}
-	session.mu.Unlock()
-	close(start)
-	settle := func() {
-		var last [2]int
-		for range 50 {
-			time.Sleep(100 * time.Millisecond)
-			session.mu.Lock()
-			current := [2]int{session.pendingCost, session.upCost}
-			session.mu.Unlock()
-			if current == last {
-				return
-			}
-			last = current
-		}
-	}
-	settle()
-	frames = frames[:0]
-	for id := uint32(1); id <= streams; id++ {
-		window, err := WindowPayload(grant)
+	for _, id := range streams {
+		window, err := WindowPayload(credit)
 		if err != nil {
 			t.Fatal(err)
 		}
 		frames = append(frames, Frame{Type: FrameWindow, StreamID: id, Payload: window})
 	}
-	if _, err := session.ProcessUp(2, testFrameBatch(t, frames...)); err != nil {
+	session.mu.Lock()
+	sequence := session.carrierLanes[0].lastUpSequence + 1
+	session.mu.Unlock()
+	if _, err := session.ProcessUp(sequence, testFrameBatch(t, frames...)); err != nil {
 		t.Fatal(err)
 	}
-	settle()
+	eventually(t, 10*time.Second, func() bool {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		room, _ := session.pendingRoomLocked(pendingHandoff)
+		if room < FrameHeaderSize+queueItemCost+1 {
+			return true
+		}
+		for _, id := range streams {
+			if state := session.streams[id]; state != nil && state.sendCredit != 0 && state.backend.outputCost != 0 {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// TestGnetAppliedUplinkReachesBackendBesideFullDownlink lets backend output
+// and partly moved output chunks of many streams fill the downlink, then
+// holds the carrier input room, as the prepay of a fragmented WebSocket
+// message does. Uplink data that the session already applied must still
+// reach the backend within the backend input minimum.
+func TestGnetAppliedUplinkReachesBackendBesideFullDownlink(t *testing.T) {
+	const streams = 24
+	server := newGnetBackendServer(t, 0)
+	app := newHTTPTestApplicationWithConfig(t, 200*time.Millisecond, func(config *ManagerConfig) {
+		config.Backend = server.listener.Addr().String()
+		config.BackendFactory = GnetBackendFactory(nil)
+		config.Carrier = CarrierWebSocket
+	}, nil)
+	_, session, _ := createOwnerTestSession(t, app)
+	defer session.Close()
+	var ids []uint32
+	var frames []Frame
+	for id := uint32(1); id <= streams; id++ {
+		ids = append(ids, id)
+		frames = append(frames, Frame{Type: FrameOpen, StreamID: id})
+	}
+	if _, err := session.ProcessUp(1, testFrameBatch(t, frames...)); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 3*time.Second, func() bool { return server.accepted.Load() == streams })
 	session.mu.Lock()
-	_, _, downCost, _ := session.directionPendingLimits()
-	over := session.pendingCost - session.upCost - downCost
+	for _, state := range session.streams {
+		state.sendCredit = 0
+	}
+	session.mu.Unlock()
+	close(server.start)
+	waitDownlinkFilled(t, session, ids, 60_000)
+	session.mu.Lock()
 	room, roomItems := session.pendingRoomLocked(pendingUplink)
 	// Leave room for the small charges of the next uplink batch.
 	holdCost, holdItems := room-64*1024, roomItems-16
 	held := holdCost > 0 && holdItems > 0 && session.reservePendingLocked(holdCost, holdItems, pendingUplink)
 	session.mu.Unlock()
-	if over <= 0 || !held {
-		t.Fatalf("setup: downlink over its limit by %d, carrier input room %d/%d", over, room, roomItems)
+	if !held {
+		t.Fatalf("cannot hold carrier input room %d/%d", room, roomItems)
 	}
 	defer func() {
 		session.mu.Lock()
-		session.releaseUpPendingLocked(holdCost, holdItems)
+		session.releasePendingLocked(pendingUplink, holdCost, holdItems)
 		session.mu.Unlock()
 	}()
-	before := received.Load()
+	before := server.received.Load()
 	if _, err := session.ProcessUp(3, testFrameBatch(t, Frame{Type: FrameData, StreamID: 1, Payload: make([]byte, 1000)})); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && received.Load()-before < 1000 {
-		time.Sleep(10 * time.Millisecond)
+	eventually(t, 2*time.Second, func() bool { return server.received.Load()-before >= 1000 })
+}
+
+// TestGnetAppliedUplinkReachesLateBackendBesideUnreadHandoff holds carrier
+// input, lets backend output fill the rest of the base and handoff frames
+// that the client does not read take their room, all while the downlink is
+// under its limit. A stream whose backend opens late must still get its
+// applied uplink data: handoff cannot take the backend input minimum.
+func TestGnetAppliedUplinkReachesLateBackendBesideUnreadHandoff(t *testing.T) {
+	const streams = 40
+	server := newGnetBackendServer(t, streams)
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	t.Cleanup(func() { gateOnce.Do(func() { close(gate) }) })
+	dialer := &net.Dialer{}
+	normal := GnetBackendFactory(nil)
+	gated := GnetBackendFactory(func(ctx context.Context, network, address, _ string) (net.Conn, error) {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return dialer.DialContext(ctx, network, address)
+	})
+	var opened atomic.Int64
+	app := newHTTPTestApplicationWithConfig(t, 200*time.Millisecond, func(config *ManagerConfig) {
+		config.Backend = server.listener.Addr().String()
+		config.Timeouts.BackendDial = time.Minute
+		config.BackendFactory = func(options BackendOpenOptions) (Backend, error) {
+			if opened.Add(1) == streams {
+				return gated(options)
+			}
+			return normal(options)
+		}
+	}, nil)
+	_, session, _ := createOwnerTestSession(t, app)
+	defer session.Close()
+	var ids []uint32
+	var frames []Frame
+	for id := uint32(1); id <= streams; id++ {
+		frames = append(frames, Frame{Type: FrameOpen, StreamID: id})
+		if id != streams {
+			ids = append(ids, id)
+		}
 	}
-	if got := received.Load() - before; got < 1000 {
-		t.Fatalf("downlink over its limit by %d: %d of 1000 applied bytes reached the backend", over, got)
+	frames = append(frames, Frame{Type: FrameData, StreamID: streams, Payload: make([]byte, 1000)})
+	if _, err := session.ProcessUp(1, testFrameBatch(t, frames...)); err != nil {
+		t.Fatal(err)
 	}
+	eventually(t, 3*time.Second, func() bool { return server.accepted.Load() == streams-1 })
+	session.mu.Lock()
+	for _, state := range session.streams {
+		state.sendCredit = 0
+	}
+	// Carrier input that is not delivered yet, as from other uploads.
+	const holdCost = 14 << 20
+	held := session.reservePendingLocked(holdCost, 0, pendingUplink)
+	session.mu.Unlock()
+	if !held {
+		t.Fatal("cannot hold carrier input")
+	}
+	defer func() {
+		session.mu.Lock()
+		session.releasePendingLocked(pendingUplink, holdCost, 0)
+		session.mu.Unlock()
+	}()
+	close(server.start)
+	waitDownlinkFilled(t, session, ids, 60_000)
+	gateOnce.Do(func() { close(gate) })
+	eventually(t, 3*time.Second, func() bool { return server.accepted.Load() == streams })
+	eventually(t, 2*time.Second, func() bool { return server.gatedReceived.Load() >= 1000 })
 }

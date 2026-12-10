@@ -106,7 +106,7 @@ func BenchmarkSessionPendingBudgetParallel(b *testing.B) {
 						b.Error("cannot reserve")
 						return
 					}
-					session.releasePendingLocked(1024, 1)
+					session.releasePendingLocked(pendingDownlink, 1024, 1)
 					session.mu.Unlock()
 				}
 			})

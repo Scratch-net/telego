@@ -1366,7 +1366,7 @@ func TestWebSocketDecoderReservationRejectsExhaustedLiveBudgets(t *testing.T) {
 		room, _ := manager.pendingRoomLocked(pendingUplink)
 		manager.mu.Unlock()
 		fill := int(room) - queueItemCost
-		if !manager.changePendingBudget(fill, 0, pendingUplink) {
+		if !manager.changePendingBudget(pendingCharge{class: pendingUplink, cost: fill}) {
 			t.Fatal("failed to exhaust global uplink budget")
 		}
 		afterFill := manager.Capacity()
@@ -1374,7 +1374,7 @@ func TestWebSocketDecoderReservationRejectsExhaustedLiveBudgets(t *testing.T) {
 		if got := manager.Capacity(); got.PendingBytes != afterFill.PendingBytes || got.PendingItems != afterFill.PendingItems {
 			t.Fatalf("failed decode changed capacity: got %#v, want %#v", got, afterFill)
 		}
-		if !manager.changePendingBudget(-fill, 0, pendingUplink) {
+		if !manager.changePendingBudget(pendingCharge{class: pendingUplink, cost: -fill}) {
 			t.Fatal("failed to release global uplink budget")
 		}
 		if got := manager.Capacity(); got.PendingBytes != baseline.PendingBytes || got.PendingItems != baseline.PendingItems {

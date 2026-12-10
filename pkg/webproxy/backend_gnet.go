@@ -126,24 +126,25 @@ func (b *socketBackend) onTraffic(c gnet.Conn) gnet.Action {
 		return gnet.Close
 	}
 	inbound := c.InboundBuffered()
-	if inbound > b.options.MaxOutputBytes {
-		// One read that exceeds all output capacity can never fit.
-		return gnet.Close
-	}
 	if inbound > 0 {
-		if inbound > b.options.MaxOutputBytes-b.outputCost ||
+		// Small limits can make one read larger than all output capacity.
+		// It is taken in parts: the rest waits in gnet's input buffer, as
+		// a paused read does.
+		take := min(inbound, b.options.MaxOutputBytes)
+		if take > b.options.MaxOutputBytes-b.outputCost ||
 			b.options.MaxOutputItems > 0 && b.outputItems >= b.options.MaxOutputItems ||
-			!reserveBackendBudget(b.options.OutputBudget, inbound, 1) {
+			!reserveBackendBudget(b.options.OutputBudget, take, 1) {
 			// The carrier drains this output: TryRead frees local capacity,
 			// and each budget release pumps this stream. Read again then.
 			return b.pauseOutput(c)
 		}
-		// Consume the complete owner read. Leaving a suffix in gnet would let
-		// its pooled ring retain capacity that unread-byte counts cannot show.
-		data := make([]byte, inbound)
+		// Otherwise consume the complete owner read. Leaving a suffix in gnet
+		// would let its pooled ring retain capacity that unread-byte counts
+		// cannot show.
+		data := make([]byte, take)
 		read, err := c.Read(data)
-		if err != nil || read != inbound {
-			releaseBackendBudget(b.options.OutputBudget, inbound, 1)
+		if err != nil || read != take {
+			releaseBackendBudget(b.options.OutputBudget, take, 1)
 			return gnet.Close
 		}
 		chunk := &socketOutputChunk{data: data}
@@ -153,9 +154,13 @@ func (b *socketBackend) onTraffic(c gnet.Conn) gnet.Action {
 			b.outputTail.next = chunk
 		}
 		b.outputTail = chunk
-		b.outputBytes += inbound
-		b.outputCost += inbound
+		b.outputBytes += take
+		b.outputCost += take
 		b.outputItems++
+		if take < inbound {
+			b.notify()
+			return b.pauseOutput(c)
+		}
 	}
 	b.notify()
 	return gnet.None

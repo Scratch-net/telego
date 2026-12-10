@@ -201,11 +201,19 @@ func validateManagerConfig(config ManagerConfig) error {
 	}
 	// The backend read of a dial backend waits for downlink room, so the
 	// downlink of one session and of all sessions must hold one data frame.
+	// The backend pump moves output only in handoff frames, and a socket
+	// backend writes input only within the backend input budget.
+	factory := config.BackendFactory != nil
 	frameCost := FrameHeaderSize + queueItemCost + 1
-	_, _, sessionDownCost, sessionDownItems := sessionDirectionLimits(limits, config.BackendFactory != nil)
-	_, _, globalDownBytes, globalDownItems := globalDirectionLimits(limits, config.BackendFactory != nil)
-	if sessionDownCost < frameCost || sessionDownItems < 1 || globalDownBytes < int64(frameCost) || globalDownItems < 1 {
+	sessionMinimum, globalMinimum := sessionMinimums(limits, factory), globalMinimums(limits, factory)
+	sessionDownCost, sessionDownItems := classCapacity(limits.MaxPendingPerSession, limits.MaxPendingItemsPerSession, sessionMinimum, pendingDownlink)
+	globalDownBytes, globalDownItems := classCapacity(limits.MaxPendingGlobal, limits.MaxPendingItemsGlobal, globalMinimum, pendingDownlink)
+	if min(sessionDownCost, globalDownBytes) < frameCost || min(sessionDownItems, globalDownItems) < 1 {
 		return fmt.Errorf("%w: pending limits cannot hold one downlink data frame", ErrInvalidManagerConfig)
+	}
+	if factory && (sessionMinimum.cost[pendingHandoff] < frameCost || sessionMinimum.items[pendingHandoff] < 1 ||
+		sessionMinimum.cost[pendingBackendInput] <= queueItemCost || sessionMinimum.items[pendingBackendInput] < 1) {
+		return fmt.Errorf("%w: backend handoff reserve cannot hold one data frame and one backend write", ErrInvalidManagerConfig)
 	}
 	if config.Carrier.usesWebSocket() {
 		// The first frame of a fragmented message prepays a maximum
@@ -213,7 +221,6 @@ func validateManagerConfig(config ManagerConfig) error {
 		// fragmented message could never start while the downlink is full.
 		upCost, upItems := maxUplinkBatchCharges(limits)
 		downCost, downItems, _ := pendingUplinkReserve(limits)
-		factory := config.BackendFactory != nil
 		sessionCost, sessionItems := sessionPendingBase(limits, factory)
 		globalCost, globalItems := globalPendingLimits(limits, factory, pendingUplink)
 		if min(sessionCost, globalCost) < upCost+downCost || min(sessionItems, globalItems) < upItems+downItems {
@@ -329,49 +336,6 @@ func directionReserves(
 	upReserveItems = min(max(shareItems, downItems), max(0, baseItems-upItems))
 	downReserveItems = min(max(shareItems, upItems), max(0, baseItems-downItems))
 	return upReserveCost, downReserveCost, upReserveItems, downReserveItems
-}
-
-// sessionDirectionLimits returns the most that carrier input may hold of the
-// uplink share of one session, and the most that the downlink may hold of its
-// share. See Session.directionPendingLimits.
-func sessionDirectionLimits(limits Limits, factory bool) (upCost, upItems, downCost, downItems int) {
-	baseCost, baseItems := sessionPendingBase(limits, factory)
-	upReserveCost, downReserveCost, upReserveItems, downReserveItems := directionReserves(limits, baseCost, baseItems, 0, 0)
-	upCost, upItems = subtractReserve(baseCost, baseItems, upReserveCost, upReserveItems)
-	downCost, downItems = subtractReserve(baseCost, baseItems, downReserveCost, downReserveItems)
-	return upCost, upItems, downCost, downItems
-}
-
-// globalDirectionLimits returns the same across all sessions. See
-// Manager.directionBudgetLimits.
-func globalDirectionLimits(limits Limits, factory bool) (upBytes, upItems, downBytes, downItems int64) {
-	byteLimit, itemLimit := globalPendingLimits(limits, factory, pendingUplink)
-	upReserveBytes, downReserveBytes, upReserveItems, downReserveItems :=
-		directionReserves(limits, byteLimit, itemLimit, byteLimit/4, itemLimit/4)
-	return int64(byteLimit - upReserveBytes), int64(itemLimit - upReserveItems),
-		int64(byteLimit - downReserveBytes), int64(itemLimit - downReserveItems)
-}
-
-// handoffMargin is how far handoff charges may take the downlink over its
-// limit: half the backend handoff reserve, so that backend input keeps the
-// other half as headroom, and at least one data frame of one byte, so that
-// the backend pump can always move output.
-func handoffMargin(limits Limits) (int, int) {
-	cost, items := backendHandoffReserve(limits)
-	return max(cost/2, FrameHeaderSize+queueItemCost+1), max(items/2, 1)
-}
-
-// downlinkExcessHeld is the part of a downlink excess over its limit that
-// lies outside the base: the control reserve and, with a backend factory, the
-// handoff margin, both for sessions sessions.
-func downlinkExcessHeld(limits Limits, factory bool, excessCost, excessItems, sessions int) (int, int) {
-	heldCost, heldItems, _ := pendingControlReserve(limits)
-	if factory {
-		marginCost, marginItems := handoffMargin(limits)
-		heldCost += marginCost
-		heldItems += marginItems
-	}
-	return min(max(0, excessCost), heldCost*sessions), min(max(0, excessItems), heldItems*sessions)
 }
 
 // sessionPendingBase limits all pending charges of one session when carrier

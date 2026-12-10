@@ -43,7 +43,7 @@ type sessionOptions struct {
 	dialBackend           BackendDialContextFunc
 	backendFactory        BackendFactory
 	owner                 gnet.EventLoop
-	budget                func(int, int, pendingClass) bool
+	budget                func(pendingCharge) bool
 	manager               *Manager
 	onFinished            func(*Session, sessionCloseReason)
 	onCarrierRetry        func(carrierOperation)
@@ -78,12 +78,15 @@ type queuedFrame struct {
 	frameType FrameType
 	streamID  uint32
 	cost      int
+	class     pendingClass
 }
 
+// downBatch is a downlink batch body with its charges. items counts the
+// charged frames.
 type downBatch struct {
-	body  []byte
-	cost  int
-	items int
+	body    []byte
+	charges classCharges
+	items   int
 }
 
 type carrierLane struct {
@@ -91,7 +94,6 @@ type carrierLane struct {
 	pendingFrames   []queuedFrame
 	pendingWindows  map[uint32]int
 	unacked         []byte
-	unackedCost     int
 	unackedItems    int
 	unackedBase     uint64
 	unackedOwner    *carrierBatchOwnership
@@ -141,8 +143,10 @@ type Session struct {
 	pumpQueued     bool
 	pumpPending    []*backendStream
 	pumpDirty      bool
-	budget         func(int, int, pendingClass) bool
+	budget         func(pendingCharge) bool
 	manager        *Manager
+	// minimums are the class minimums of this session; see budget.go.
+	minimums classCharges
 
 	mu                sync.Mutex
 	streams           map[uint32]*streamState
@@ -156,17 +160,12 @@ type Session struct {
 	httpApplication   httpApplicationPool
 	carrierOwnedCost  int
 	carrierOwnedItems int
-	// carrierDown counts the downlink batches inside carrierOwned.
-	carrierDownCost  int
-	carrierDownItems int
-	pendingCost      int
-	pendingItems     int
-	// upCost and upItems count the uplink share of pendingCost and
-	// pendingItems: carrier input, its backend writes, backend input
-	// buffers, and stream history. The rest belongs to the downlink and
-	// control. Each direction leaves the other one maximum batch.
-	upCost         int
-	upItems        int
+	// carrierDown splits the downlink batches inside carrierOwned by class.
+	carrierDown  classCharges
+	pendingCost  int
+	pendingItems int
+	// usage splits pendingCost and pendingItems by class.
+	usage          classCharges
 	closed         bool
 	closeReason    sessionCloseReason
 	lastActivity   time.Time
@@ -243,6 +242,7 @@ func newSession(options sessionOptions) *Session {
 		owner:                 options.owner,
 		budget:                options.budget,
 		manager:               options.manager,
+		minimums:              sessionMinimums(options.limits, options.backendFactory != nil),
 		streams:               make(map[uint32]*streamState),
 		backends:              make(map[*backendStream]struct{}),
 		tombstones:            newBoundedSet[uint32](options.limits.MaxClosedStreamIDs),
@@ -316,7 +316,7 @@ func (r *webSocketInputReservation) resize(size int) bool {
 		return false
 	}
 	if delta < 0 {
-		r.session.releaseUpPendingLocked(-delta, -deltaItems)
+		r.session.releasePendingLocked(pendingUplink, -delta, -deltaItems)
 	}
 	r.session.carrierOwnedCost += delta
 	r.session.carrierOwnedItems += deltaItems
@@ -334,7 +334,7 @@ func (r *webSocketInputReservation) sealApplication(cost, items int) bool {
 	unusedCost, unusedItems := r.applyCost-cost, r.applyItems-items
 	r.session.carrierOwnedCost -= unusedCost
 	r.session.carrierOwnedItems -= unusedItems
-	r.session.releaseUpPendingLocked(unusedCost, unusedItems)
+	r.session.releasePendingLocked(pendingUplink, unusedCost, unusedItems)
 	r.cost -= unusedCost
 	r.items -= unusedItems
 	r.applyCost, r.applyItems, r.sealed = cost, items, true
@@ -383,7 +383,7 @@ func (r *webSocketInputReservation) transferApplicationLocked(cost, items int) b
 	s := r.session
 	s.carrierOwnedCost -= r.applyCost
 	s.carrierOwnedItems -= r.applyItems
-	s.releaseUpPendingQuietLocked(r.applyCost-cost, r.applyItems-items)
+	s.releasePendingQuietLocked(pendingUplink, r.applyCost-cost, r.applyItems-items)
 	r.cost -= r.applyCost
 	r.items -= r.applyItems
 	r.applyCost, r.applyItems = 0, 0
@@ -402,7 +402,7 @@ func (r *webSocketInputReservation) Release() {
 	r.released = true
 	r.session.carrierOwnedCost -= r.cost
 	r.session.carrierOwnedItems -= r.items
-	r.session.releaseUpPendingLocked(r.cost, r.items)
+	r.session.releasePendingLocked(pendingUplink, r.cost, r.items)
 	r.cost = 0
 	r.items = 0
 }
@@ -644,7 +644,7 @@ func (s *Session) processUpWithDigest(
 		ok = s.reservePendingLocked(reservedCost, reservedItems, pendingUplink)
 	}
 	if !ok {
-		s.releaseUpPendingLocked(historyCost, 0)
+		s.releasePendingLocked(pendingUplink, historyCost, 0)
 		s.mu.Unlock()
 		s.recordBackpressure(carrierOperationUplink)
 		return 0, ErrBackpressure
@@ -735,9 +735,9 @@ type PollLease struct {
 // batch charge. A response still owns that charge after replay is discarded.
 // Session.mu protects both the references and the carrier-owned ledger.
 type carrierBatchOwnership struct {
-	session     *Session
-	cost, items int
-	refs        int
+	session *Session
+	charges classCharges
+	refs    int
 }
 
 func (o *carrierBatchOwnership) releaseLocked() {
@@ -749,11 +749,11 @@ func (o *carrierBatchOwnership) releaseLocked() {
 	}
 	o.refs--
 	if o.refs == 0 {
-		o.session.carrierOwnedCost -= o.cost
-		o.session.carrierOwnedItems -= o.items
-		o.session.carrierDownCost -= o.cost
-		o.session.carrierDownItems -= o.items
-		o.session.releasePendingLocked(o.cost, o.items)
+		cost, items := o.charges.total()
+		o.session.carrierOwnedCost -= cost
+		o.session.carrierOwnedItems -= items
+		o.session.carrierDown.subtractAll(o.charges)
+		o.session.releaseChargesLocked(o.charges)
 	}
 }
 
@@ -957,7 +957,6 @@ func (s *Session) pollCarrier(
 		lane.unackedOwner.releaseLocked()
 		lane.unackedOwner = nil
 		lane.unacked = nil
-		lane.unackedCost = 0
 		lane.unackedItems = 0
 	} else if cursor != lane.downCursor {
 		backends := s.laneProtocolFailureLocked(laneID, expected)
@@ -991,13 +990,12 @@ func (s *Session) pollCarrier(
 			lane.downCursor++
 			lane.unackedBase = cursor
 			lane.unacked = batch.body
-			lane.unackedCost = batch.cost
 			lane.unackedItems = batch.items
-			lane.unackedOwner = &carrierBatchOwnership{session: s, cost: batch.cost, items: batch.items, refs: 1}
-			s.carrierOwnedCost += batch.cost
-			s.carrierOwnedItems += batch.items
-			s.carrierDownCost += batch.cost
-			s.carrierDownItems += batch.items
+			lane.unackedOwner = &carrierBatchOwnership{session: s, charges: batch.charges, refs: 1}
+			batchCost, batchItems := batch.charges.total()
+			s.carrierOwnedCost += batchCost
+			s.carrierOwnedItems += batchItems
+			s.carrierDown.addAll(batch.charges)
 			next := lane.downCursor
 			body := batch.body
 			lease.retainBodyLocked()
@@ -1488,6 +1486,7 @@ func (s *Session) queueFrameLocked(frameType FrameType, streamID uint32, payload
 		frameType: frameType,
 		streamID:  streamID,
 		cost:      cost,
+		class:     class,
 	})
 	if frameType == FrameWindow {
 		lane.pendingWindows[streamID] = len(lane.pendingFrames) - 1
@@ -1503,27 +1502,6 @@ func (s *Session) downPayloadLimit(limit int) int {
 		return limit
 	}
 	return min(limit, s.downFrameBytes-FrameHeaderSize)
-}
-
-func (s *Session) uplinkPendingLimits() (int, int) {
-	return sessionPendingBase(s.limits, s.backendFactory != nil)
-}
-
-// directionPendingLimits returns the most that carrier input may hold of the
-// uplink share, and the most that the downlink may hold of its share. Each
-// direction leaves the other one maximum batch, so a full downlink cannot
-// stop the next uplink message, and full carrier input cannot stop the
-// downlink. See directionReserves for small configurations.
-func (s *Session) directionPendingLimits() (upCost, upItems, downCost, downItems int) {
-	return sessionDirectionLimits(s.limits, s.backendFactory != nil)
-}
-
-// isUplinkPendingClass reports a class whose charges count as uplink usage:
-// carrier input and the backend input that drains it. Only carrier input
-// admission is limited by that usage; backend input keeps its headroom so
-// that queued uplink data can always reach the backend.
-func isUplinkPendingClass(class pendingClass) bool {
-	return class == pendingUplink || class == pendingBackendInput
 }
 
 func subtractReserve(cost, items, reserveCost, reserveItems int) (int, int) {
@@ -1553,57 +1531,43 @@ func (s *Session) reservePendingLocked(cost, items int, class pendingClass) bool
 	return s.reserveBackendPendingLocked(nil, cost, items, class)
 }
 
-// pendingRoomLocked is what class can reserve now in this session, before the
-// global budget: its class limit on all pending charges, and for carrier
-// input, downlink, and handoff admission also a direction limit.
-//
-// Handoff charges can take the downlink over its limit by the handoff margin,
-// and control charges by the control reserve. Both lie outside the base, so
-// carrier input and backend input do not count that excess against their
-// class limits: a full downlink leaves carrier input one maximum message and
-// backend input its headroom. No class takes the session over its limit.
+// pendingRoomLocked is what class can reserve now in this session, before
+// the global budget: the free space of the session without the unmet
+// minimums of the other classes. Control may use all free space.
 func (s *Session) pendingRoomLocked(class pendingClass) (int, int) {
-	costLimit, itemLimit := s.classPendingLimits(class)
-	cost, items := costLimit-s.pendingCost, itemLimit-s.pendingItems
-	upCost, upItems, downCost, downItems := s.directionPendingLimits()
-	downUsedCost, downUsedItems := s.pendingCost-s.upCost, s.pendingItems-s.upItems
-	switch class {
-	case pendingUplink, pendingBackendInput:
-		heldCost, heldItems := downlinkExcessHeld(s.limits, s.backendFactory != nil,
-			downUsedCost-downCost, downUsedItems-downItems, 1)
-		cost = min(cost+heldCost, s.limits.MaxPendingPerSession-s.pendingCost)
-		items = min(items+heldItems, s.limits.MaxPendingItemsPerSession-s.pendingItems)
-		if class == pendingUplink {
-			cost, items = min(cost, upCost-s.upCost), min(items, upItems-s.upItems)
-		}
-	case pendingDownlink:
-		cost, items = min(cost, downCost-downUsedCost), min(items, downItems-downUsedItems)
-	case pendingHandoff:
-		marginCost, marginItems := handoffMargin(s.limits)
-		cost = min(cost, downCost+marginCost-downUsedCost)
-		items = min(items, downItems+marginItems-downUsedItems)
+	cost := s.limits.MaxPendingPerSession - s.pendingCost
+	items := s.limits.MaxPendingItemsPerSession - s.pendingItems
+	if class == pendingControl {
+		return cost, items
 	}
-	return cost, items
+	unmetCost, unmetItems := s.minimums.unmet(s.usage, func(other pendingClass) bool { return other != class })
+	return cost - unmetCost, items - unmetItems
 }
 
-// classPendingLimits limits all pending charges when class reserves. Control
-// may use everything. Other classes leave the control reserve, and carrier
-// and downlink admission also leave the backend handoff reserve.
-func (s *Session) classPendingLimits(class pendingClass) (int, int) {
-	costLimit := s.limits.MaxPendingPerSession
-	itemLimit := s.limits.MaxPendingItemsPerSession
-	switch class {
-	case pendingUplink, pendingDownlink:
-		costLimit, itemLimit = s.uplinkPendingLimits()
-	case pendingHandoff:
-		reserveCost, reserveItems, _ := pendingControlReserve(s.limits)
-		costLimit, itemLimit = subtractReserve(costLimit, itemLimit, reserveCost, reserveItems)
-	case pendingBackendInput:
-		reserveCost, reserveItems, _ := pendingControlReserve(s.limits)
-		handoffCost, handoffItems := backendHandoffReserve(s.limits)
-		costLimit, itemLimit = subtractReserve(costLimit, itemLimit, reserveCost+handoffCost/2, reserveItems+handoffItems/2)
+// globalRoomLocked is what class can reserve now across all sessions for
+// this session, or the session room without a manager.
+func (s *Session) globalRoomLocked(class pendingClass) (int, int) {
+	cost, items := s.pendingRoomLocked(class)
+	if s.manager == nil {
+		return cost, items
 	}
-	return costLimit, itemLimit
+	unmetCost := max(0, s.minimums.cost[class]-s.usage.cost[class])
+	unmetItems := max(0, s.minimums.items[class]-s.usage.items[class])
+	s.manager.mu.Lock()
+	globalCost, globalItems := s.manager.sessionRoomLocked(class, unmetCost, unmetItems)
+	s.manager.mu.Unlock()
+	return int(min(int64(cost), globalCost)), int(min(int64(items), globalItems))
+}
+
+// chargeLocked returns the global change of cost and items of class, with
+// the part beyond the session minimum of a session reserved class.
+func (s *Session) chargeLocked(class pendingClass, cost, items int) pendingCharge {
+	charge := pendingCharge{class: class, cost: cost, items: items}
+	if sessionReservedClass(class) {
+		charge.overCost = overPart(cost, s.usage.cost[class], s.minimums.cost[class])
+		charge.overItems = overPart(items, s.usage.items[class], s.minimums.items[class])
+	}
+	return charge
 }
 
 func (s *Session) reserveBackendPendingLocked(backend *backendStream, cost, items int, class pendingClass) bool {
@@ -1614,63 +1578,51 @@ func (s *Session) reserveBackendPendingLocked(backend *backendStream, cost, item
 	if cost < 0 || items < 0 || cost > roomCost || items > roomItems {
 		return false
 	}
+	charge := s.chargeLocked(class, cost, items)
 	if backend != nil && s.manager != nil {
-		if !s.manager.reserveBackendPending(backend, cost, items, class) {
+		if !s.manager.reserveBackendPending(backend, charge) {
 			return false
 		}
 	} else if s.budget != nil {
-		if !s.budget(cost, items, class) {
+		if !s.budget(charge) {
 			return false
 		}
 	}
 	s.pendingCost += cost
 	s.pendingItems += items
-	if isUplinkPendingClass(class) {
-		s.upCost += cost
-		s.upItems += items
-	}
+	s.usage.add(class, cost, items)
 	return true
 }
 
-// releasePendingLocked releases a downlink or control charge.
-func (s *Session) releasePendingLocked(cost, items int) {
-	s.releasePendingQuietLocked(cost, items)
+// releasePendingLocked releases a charge of class and schedules the backend
+// pump, which may wait for the released budget.
+func (s *Session) releasePendingLocked(class pendingClass, cost, items int) {
+	s.releasePendingQuietLocked(class, cost, items)
 	s.scheduleBackendPumpLocked()
 }
 
-func (s *Session) releasePendingQuietLocked(cost, items int) {
-	s.releaseDirectionQuietLocked(cost, items, false)
-}
-
-// releaseUpPendingLocked releases a charge that an uplink class reserved.
-func (s *Session) releaseUpPendingLocked(cost, items int) {
-	s.releaseUpPendingQuietLocked(cost, items)
+// releaseChargesLocked releases charges of several classes, then schedules
+// the backend pump.
+func (s *Session) releaseChargesLocked(charges classCharges) {
+	for class := range pendingClassCount {
+		s.releasePendingQuietLocked(pendingClass(class), charges.cost[class], charges.items[class])
+	}
 	s.scheduleBackendPumpLocked()
 }
 
-func (s *Session) releaseUpPendingQuietLocked(cost, items int) {
-	s.releaseDirectionQuietLocked(cost, items, true)
-}
-
-func (s *Session) releaseDirectionQuietLocked(cost, items int, up bool) {
+func (s *Session) releasePendingQuietLocked(class pendingClass, cost, items int) {
 	if cost == 0 && items == 0 {
 		return
 	}
-	if cost < 0 || items < 0 || cost > s.pendingCost || items > s.pendingItems ||
-		up && (cost > s.upCost || items > s.upItems) ||
-		!up && (cost > s.pendingCost-s.upCost || items > s.pendingItems-s.upItems) {
+	if cost < 0 || items < 0 || cost > s.usage.cost[class] || items > s.usage.items[class] {
 		panic("invalid WEB session pending budget release")
 	}
+	charge := s.chargeLocked(class, -cost, -items)
 	s.pendingCost -= cost
 	s.pendingItems -= items
-	class := pendingDownlink
-	if up {
-		s.upCost -= cost
-		s.upItems -= items
-		class = pendingUplink
-	}
+	s.usage.add(class, -cost, -items)
 	if s.budget != nil {
-		s.budget(-cost, -items, class)
+		s.budget(charge)
 	}
 	s.notifyBudgetLocked()
 }
@@ -1701,7 +1653,7 @@ func (s *Session) takeDownBatchLocked(lane *carrierLane) downBatch {
 // always taken, even when it alone exceeds byteLimit.
 func (s *Session) takeDownFramesLocked(lane *carrierLane, byteLimit, frameLimit int, mustFit bool) downBatch {
 	size := 0
-	cost := 0
+	var charges classCharges
 	count := 0
 	for count < len(lane.pendingFrames) && count < frameLimit {
 		next := len(lane.pendingFrames[count].encoded)
@@ -1709,7 +1661,7 @@ func (s *Session) takeDownFramesLocked(lane *carrierLane, byteLimit, frameLimit 
 			break
 		}
 		size += next
-		cost += lane.pendingFrames[count].cost
+		charges.add(lane.pendingFrames[count].class, lane.pendingFrames[count].cost, 1)
 		count++
 	}
 	body := make([]byte, 0, size)
@@ -1728,7 +1680,7 @@ func (s *Session) takeDownFramesLocked(lane *carrierLane, byteLimit, frameLimit 
 	if len(lane.pendingFrames) == 0 {
 		lane.pendingFrames = nil
 	}
-	return downBatch{body: body, cost: cost, items: count}
+	return downBatch{body: body, charges: charges, items: count}
 }
 
 // nextStreamChunk appends queued frames to the fresh batch that lease is
@@ -1765,14 +1717,12 @@ func (s *Session) nextStreamChunk(ctx context.Context, lease *PollLease, deadlin
 			// Append writes only past the length of earlier slices, so queued
 			// owned writes of earlier chunks keep their bytes.
 			lane.unacked = append(lane.unacked, batch.body...)
-			lane.unackedCost += batch.cost
 			lane.unackedItems += batch.items
-			lease.bodyOwner.cost += batch.cost
-			lease.bodyOwner.items += batch.items
-			s.carrierOwnedCost += batch.cost
-			s.carrierOwnedItems += batch.items
-			s.carrierDownCost += batch.cost
-			s.carrierDownItems += batch.items
+			lease.bodyOwner.charges.addAll(batch.charges)
+			batchCost, batchItems := batch.charges.total()
+			s.carrierOwnedCost += batchCost
+			s.carrierOwnedItems += batchItems
+			s.carrierDown.addAll(batch.charges)
 			s.lastActivity = time.Now()
 			chunk := lane.unacked[start:len(lane.unacked):len(lane.unacked)]
 			s.mu.Unlock()
@@ -1817,13 +1767,11 @@ func (s *Session) dropPendingStreamFramesLocked(streamID uint32) {
 		return
 	}
 	kept := lane.pendingFrames[:0]
-	releasedCost := 0
-	releasedItems := 0
+	var released classCharges
 	for index := range lane.pendingFrames {
 		frame := lane.pendingFrames[index]
 		if frame.streamID == streamID {
-			releasedCost += frame.cost
-			releasedItems++
+			released.add(frame.class, frame.cost, 1)
 			lane.pendingFrames[index] = queuedFrame{}
 			continue
 		}
@@ -1841,9 +1789,7 @@ func (s *Session) dropPendingStreamFramesLocked(streamID uint32) {
 	if len(lane.pendingFrames) == 0 {
 		lane.pendingFrames = nil
 	}
-	if releasedCost != 0 || releasedItems != 0 {
-		s.releasePendingLocked(releasedCost, releasedItems)
-	}
+	s.releaseChargesLocked(released)
 }
 
 func (s *Session) releaseCarrierLaneLocked(laneID uint32) {
@@ -1860,21 +1806,17 @@ func (s *Session) releaseCarrierLaneLocked(laneID uint32) {
 	delete(s.carrierLanes, laneID)
 	lane.unackedOwner.releaseLocked()
 	lane.unackedOwner = nil
-	cost, items := 0, 0
+	var released classCharges
 	for index := range lane.pendingFrames {
-		cost += lane.pendingFrames[index].cost
-		items++
+		released.add(lane.pendingFrames[index].class, lane.pendingFrames[index].cost, 1)
 		lane.pendingFrames[index] = queuedFrame{}
 	}
 	lane.pendingFrames = nil
 	lane.pendingWindows = nil
 	lane.unacked = nil
-	lane.unackedCost = 0
 	lane.unackedItems = 0
 	s.signalPollLocked(lane)
-	if cost != 0 || items != 0 {
-		s.releasePendingLocked(cost, items)
-	}
+	s.releaseChargesLocked(released)
 }
 
 func (s *Session) releaseStreamWritesLocked(state *streamState) {
@@ -1928,30 +1870,23 @@ func (s *Session) closeLocked(reason sessionCloseReason) []*backendStream {
 	}
 	// Owner backends and HTTP handlers retain charges until they release the
 	// actual storage. Other sessions cannot reuse their capacity early.
-	upCost, upItems := s.carrierOwnedCost-s.carrierDownCost, s.carrierOwnedItems-s.carrierDownItems
-	downCost, downItems := s.carrierDownCost, s.carrierDownItems
+	// Everything else that the session charged is dropped now.
+	retained := s.carrierDown
+	downCost, downItems := s.carrierDown.total()
+	retained.add(pendingUplink, s.carrierOwnedCost-downCost, s.carrierOwnedItems-downItems)
 	for backend := range s.backends {
-		upCost += backend.inputCost
-		upItems += backend.inputItems
-		downCost += backend.outputCost
-		downItems += backend.outputItems
+		retained.add(pendingBackendInput, backend.inputCost, backend.inputItems)
+		retained.add(pendingDownlink, backend.outputCost, backend.outputItems)
 	}
-	if s.budget != nil {
-		if upCost != s.upCost || upItems != s.upItems {
-			s.budget(upCost-s.upCost, upItems-s.upItems, pendingUplink)
-		}
-		oldDownCost, oldDownItems := s.pendingCost-s.upCost, s.pendingItems-s.upItems
-		if downCost != oldDownCost || downItems != oldDownItems {
-			s.budget(downCost-oldDownCost, downItems-oldDownItems, pendingDownlink)
-		}
+	dropped := s.usage
+	dropped.subtractAll(retained)
+	for class := range pendingClassCount {
+		s.releasePendingQuietLocked(pendingClass(class), dropped.cost[class], dropped.items[class])
 	}
-	s.upCost, s.upItems = upCost, upItems
-	s.pendingCost, s.pendingItems = upCost+downCost, upItems+downItems
 	for _, lane := range s.carrierLanes {
 		lane.pendingFrames = nil
 		lane.pendingWindows = nil
 		lane.unacked = nil
-		lane.unackedCost = 0
 		lane.unackedItems = 0
 		s.signalPollLocked(lane)
 	}

@@ -117,27 +117,45 @@ func newBudgetTestFixture(t *testing.T, count int, mutate ...func(*ManagerConfig
 	return x
 }
 
-// fillGlobal makes other sessions hold the rest of the global limit of
-// class and returns the cost.
+// fillGlobal makes other sessions hold all global room that class can take
+// beyond its minimum and returns the cost. For a session reserved class, each
+// session first holds its own minimum of class, so that its next charges of
+// class lie beyond it, where global pressure can block them.
 func (x *budgetTestFixture) fillGlobal(t *testing.T, class pendingClass) int {
 	t.Helper()
+	if sessionReservedClass(class) {
+		for _, session := range x.sessions {
+			useSessionMinimum(t, session, class)
+		}
+	}
 	x.manager.mu.Lock()
-	limit, _ := x.manager.pendingBudgetLimits(class)
-	cost := limit - int(x.manager.pendingBytes)
+	bytes, _ := x.manager.pendingRoomLocked(class)
+	bytes -= int64(max(0, x.manager.minimums.cost[class]-x.manager.usage.cost[class]))
 	x.manager.mu.Unlock()
-	x.holdGlobal(cost, 0)
-	return cost
+	x.holdGlobal(int(bytes), 0)
+	return int(bytes)
 }
 
-// holdGlobal charges uplink usage of other sessions directly, because no
-// single class may take the pool, and every class counts uplink usage.
+// useSessionMinimum makes session hold the rest of its minimum of class.
+// Closing the session releases the charge.
+func useSessionMinimum(t *testing.T, session *Session, class pendingClass) {
+	t.Helper()
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	cost := max(0, session.minimums.cost[class]-session.usage.cost[class])
+	items := max(0, session.minimums.items[class]-session.usage.items[class])
+	if !session.reservePendingLocked(cost, items, class) {
+		t.Fatalf("cannot hold the session minimum %d/%d of class %d", cost, items, class)
+	}
+}
+
+// holdGlobal charges usage of other sessions beyond their minimums directly:
+// it takes free space but no class minimum.
 func (x *budgetTestFixture) holdGlobal(cost, items int) {
 	x.manager.mu.Lock()
 	defer x.manager.mu.Unlock()
 	x.manager.pendingBytes += int64(cost)
 	x.manager.pendingItems += int64(items)
-	x.manager.upBytes += int64(cost)
-	x.manager.upItems += int64(items)
 }
 
 func (x *budgetTestFixture) releaseGlobal(cost int) {
@@ -147,7 +165,9 @@ func (x *budgetTestFixture) releaseGlobal(cost int) {
 func (x *budgetTestFixture) releaseGlobalItems(cost, items int) {
 	x.manager.mu.Lock()
 	defer x.manager.mu.Unlock()
-	x.manager.changePendingBudgetLocked(-cost, -items, pendingUplink)
+	x.manager.changePendingBudgetLocked(pendingCharge{
+		class: pendingBackendInput, cost: -cost, items: -items, overCost: -cost, overItems: -items,
+	})
 }
 
 func (x *budgetTestFixture) openInput(t *testing.T, index int, data []byte) {
@@ -182,12 +202,15 @@ func TestBackendGlobalBudgetReleaseResumesOtherOwner(t *testing.T) {
 	}
 }
 
+// A release that fits one waiter wakes only that owner. The first write
+// moves its charge from carrier input to backend input, which leaves the
+// released space free again, so the second waiter needs more than that.
 func TestBackendGlobalBudgetWakeDoesNotHerdOrSpin(t *testing.T) {
 	x := newBudgetTestFixture(t, 3)
 	payload := bytes.Repeat([]byte{1}, 3000)
-	for index := 1; index < 3; index++ {
-		x.openInput(t, index, payload)
-	}
+	larger := bytes.Repeat([]byte{1}, 4000)
+	x.openInput(t, 1, payload)
+	x.openInput(t, 2, larger)
 	filler := x.fillGlobal(t, pendingBackendInput)
 	for index := 1; index < 3; index++ {
 		x.owners[index].drain(t)
@@ -207,7 +230,7 @@ func TestBackendGlobalBudgetWakeDoesNotHerdOrSpin(t *testing.T) {
 	}
 	x.releaseGlobal(filler - oneCopy)
 	x.owners[2].next(t)
-	if second.heldBytes != len(payload) {
+	if second.heldBytes != len(larger) {
 		t.Fatal("eligible second waiter did not resume")
 	}
 }
@@ -410,9 +433,12 @@ func TestBackendGlobalItemReleaseResumesInput(t *testing.T) {
 		config.Limits.MaxPendingItemsGlobal = 1024
 	})
 	x.openInput(t, 1, []byte{1})
+	for _, session := range x.sessions {
+		useSessionMinimum(t, session, pendingBackendInput)
+	}
 	x.manager.mu.Lock()
-	_, limit := x.manager.pendingBudgetLimits(pendingBackendInput)
-	items := limit - int(x.manager.pendingItems)
+	_, room := x.manager.pendingRoomLocked(pendingBackendInput)
+	items := int(room) - max(0, x.manager.minimums.items[pendingBackendInput]-x.manager.usage.items[pendingBackendInput])
 	x.manager.mu.Unlock()
 	x.holdGlobal(items*queueItemCost, items)
 	x.owners[1].drain(t)

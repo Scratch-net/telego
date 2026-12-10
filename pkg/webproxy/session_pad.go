@@ -49,6 +49,6 @@ func (s *Session) padDownBatchLocked(batch *downBatch) bool {
 	header[0] = byte(FramePad)
 	binary.BigEndian.PutUint32(header[4:FrameHeaderSize], uint32(payload))
 	batch.body = padded
-	batch.cost += FrameHeaderSize + payload
+	batch.charges.add(pendingDownlink, FrameHeaderSize+payload, 0)
 	return true
 }

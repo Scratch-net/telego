@@ -486,11 +486,12 @@ func TestOwnerBackendDirectionalHandoffReserves(t *testing.T) {
 		globalRoom, _ := app.manager.pendingRoomLocked(pendingUplink)
 		app.manager.mu.Unlock()
 		globalFiller := int(globalRoom)
-		if globalFiller > 0 && !app.manager.changePendingBudget(globalFiller, 0, pendingUplink) {
+		if globalFiller > 0 && !app.manager.changePendingBudget(pendingCharge{class: pendingUplink, cost: globalFiller}) {
 			finished <- errors.New("could not saturate global ordinary budget")
 			return nil
 		}
-		input := headroom/2 - queueItemCost
+		// Backend input fills exactly its own minimum.
+		input := session.minimums.cost[pendingBackendInput] - queueItemCost
 		if !backend.options.InputBudget.Reserve(input, 1) {
 			finished <- errors.New("full carrier queue prevented source-to-core handoff")
 			return nil
@@ -503,13 +504,13 @@ func TestOwnerBackendDirectionalHandoffReserves(t *testing.T) {
 		downCost := min(4096, headroom/2)
 		ok = session.reservePendingLocked(downCost, 1, pendingHandoff)
 		if ok {
-			session.releasePendingQuietLocked(downCost, 1)
+			session.releasePendingQuietLocked(pendingHandoff, downCost, 1)
 		}
-		session.releaseUpPendingQuietLocked(filler, 0)
+		session.releasePendingQuietLocked(pendingUplink, filler, 0)
 		session.mu.Unlock()
 		backend.options.InputBudget.Release(input, 1)
 		if globalFiller > 0 {
-			app.manager.changePendingBudget(-globalFiller, 0, pendingUplink)
+			app.manager.changePendingBudget(pendingCharge{class: pendingUplink, cost: -globalFiller})
 		}
 		if !ok {
 			finished <- errors.New("stalled uplink prevented downlink destination reservation")

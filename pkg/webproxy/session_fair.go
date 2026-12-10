@@ -82,10 +82,10 @@ func (s *Session) takeFairDownBatchLocked(lane *carrierLane, byteLimit int) down
 	}
 
 	body := make([]byte, 0, size)
-	cost := 0
+	var charges classCharges
 	for _, index := range order {
 		body = append(body, pending[index].encoded...)
-		cost += pending[index].cost
+		charges.add(pending[index].class, pending[index].cost, 1)
 	}
 	kept := pending[:0]
 	for index := range pending {
@@ -104,5 +104,5 @@ func (s *Session) takeFairDownBatchLocked(lane *carrierLane, byteLimit int) down
 	if len(lane.pendingFrames) == 0 {
 		lane.pendingFrames = nil
 	}
-	return downBatch{body: body, cost: cost, items: len(order)}
+	return downBatch{body: body, charges: charges, items: len(order)}
 }

@@ -98,6 +98,7 @@ type Manager struct {
 	backendNet     string
 	backend        string
 	limits         Limits
+	minimums       classCharges // global class minimums; see budget.go
 	timeouts       Timeouts
 	dialBackend    BackendDialContextFunc
 	backendFactory BackendFactory
@@ -107,18 +108,19 @@ type Manager struct {
 	budgetActive   *backendBudgetWake
 	budgetTasks    map[*backendBudgetWake]struct{}
 
-	mu                      sync.Mutex
-	bootstraps              map[uint64]*bootstrap
-	sessions                map[uint64]*Session
-	closedTokens            map[uint64]*closedToken
-	closedOrder             list.List
-	bootstrapOrder          list.List // issue order, which is also expiry order
-	streams                 int
-	dials                   int
-	pendingBytes            int64
-	pendingItems            int64
-	upBytes                 int64         // uplink share of pendingBytes
-	upItems                 int64         // uplink share of pendingItems
+	mu             sync.Mutex
+	bootstraps     map[uint64]*bootstrap
+	sessions       map[uint64]*Session
+	closedTokens   map[uint64]*closedToken
+	closedOrder    list.List
+	bootstrapOrder list.List // issue order, which is also expiry order
+	streams        int
+	dials          int
+	pendingBytes   int64
+	pendingItems   int64
+	// usage splits pendingBytes and pendingItems by class, without the parts
+	// of session reserved classes beyond a session minimum.
+	usage                   classCharges
 	pendingReleased         chan struct{} // closed by the next release; nil without a waiter
 	httpUpDiscards          int
 	httpUpDiscardLimit      int
@@ -173,6 +175,7 @@ func NewManager(config ManagerConfig) (*Manager, error) {
 		backendNet:              backendNetwork,
 		backend:                 backendAddress,
 		limits:                  config.Limits,
+		minimums:                globalMinimums(config.Limits, config.BackendFactory != nil),
 		httpUpDiscardLimit:      discardLimit,
 		httpUpDiscardPerSession: discardLocal,
 		timeouts:                config.Timeouts,
@@ -578,97 +581,95 @@ func (m *Manager) streamFinished() {
 	m.streams--
 }
 
-func (m *Manager) changePendingBudget(byteDelta, itemDelta int, class pendingClass) bool {
+func (m *Manager) changePendingBudget(charge pendingCharge) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.changePendingBudgetLocked(byteDelta, itemDelta, class)
+	return m.changePendingBudgetLocked(charge)
 }
 
-func (m *Manager) pendingBudgetLimits(class pendingClass) (int, int) {
-	return globalPendingLimits(m.limits, m.backendFactory != nil, class)
-}
-
-// directionBudgetLimits returns the most that carrier input may hold of the
-// uplink share across all sessions, and the most that the downlink may hold
-// of its share. Each direction leaves the other a quarter of the pool and at
-// least one maximum batch. See directionReserves for small configurations.
-func (m *Manager) directionBudgetLimits() (upBytes, upItems, downBytes, downItems int64) {
-	return globalDirectionLimits(m.limits, m.backendFactory != nil)
-}
-
-// pendingRoomLocked is what class can reserve now across all sessions, with
-// the rules of Session.pendingRoomLocked and the margins of all sessions.
-func (m *Manager) pendingRoomLocked(class pendingClass) (int64, int64) {
-	byteLimit, itemLimit := m.pendingBudgetLimits(class)
-	bytes, items := int64(byteLimit)-m.pendingBytes, int64(itemLimit)-m.pendingItems
-	upBytes, upItems, downBytes, downItems := m.directionBudgetLimits()
-	downUsedBytes, downUsedItems := m.pendingBytes-m.upBytes, m.pendingItems-m.upItems
-	switch class {
-	case pendingUplink, pendingBackendInput:
-		heldBytes, heldItems := downlinkExcessHeld(m.limits, m.backendFactory != nil,
-			int(downUsedBytes-downBytes), int(downUsedItems-downItems), m.limits.MaxSessions)
-		bytes = min(bytes+int64(heldBytes), int64(m.limits.MaxPendingGlobal)-m.pendingBytes)
-		items = min(items+int64(heldItems), int64(m.limits.MaxPendingItemsGlobal)-m.pendingItems)
-		if class == pendingUplink {
-			bytes, items = min(bytes, upBytes-m.upBytes), min(items, upItems-m.upItems)
-		}
-	case pendingDownlink:
-		bytes, items = min(bytes, downBytes-downUsedBytes), min(items, downItems-downUsedItems)
-	case pendingHandoff:
-		marginBytes, marginItems := m.handoffBudgetMargin()
-		bytes = min(bytes, downBytes+marginBytes-downUsedBytes)
-		items = min(items, downItems+marginItems-downUsedItems)
+// protectedBy reports whether a reservation of class must leave the unmet
+// global minimum of other. Control beyond a session minimum may take the
+// shared minimums of carrier input and backend output, but never a session
+// reserved minimum, so that one session cannot stop the control frames,
+// handoff, or backend input of another.
+func protectedBy(class, other pendingClass) bool {
+	if class == pendingControl {
+		return sessionReservedClass(other)
 	}
-	return bytes, items
+	return true
+}
+
+// fitsPendingLocked reports whether the global budget can take charge. The
+// part of a session reserved class within the session minimum always fits,
+// because all sessions together keep the global minimum of the class. The
+// rest leaves the unmet minimums of the classes that charge must protect.
+func (m *Manager) fitsPendingLocked(charge pendingCharge) bool {
+	freeBytes := int64(m.limits.MaxPendingGlobal) - m.pendingBytes
+	freeItems := int64(m.limits.MaxPendingItemsGlobal) - m.pendingItems
+	if int64(charge.cost) > freeBytes || int64(charge.items) > freeItems {
+		return false
+	}
+	needBytes, needItems := charge.cost, charge.items
+	protect := func(other pendingClass) bool { return other != charge.class && protectedBy(charge.class, other) }
+	if sessionReservedClass(charge.class) {
+		needBytes, needItems = charge.overCost, charge.overItems
+		protect = func(other pendingClass) bool { return protectedBy(charge.class, other) }
+	}
+	unmetBytes, unmetItems := m.minimums.unmet(m.usage, protect)
+	// Control floods can take the shared minimums, which leaves no headroom
+	// beside them. A charge without such a part still fits.
+	return (needBytes == 0 || int64(needBytes) <= freeBytes-int64(unmetBytes)) &&
+		(needItems == 0 || int64(needItems) <= freeItems-int64(unmetItems))
+}
+
+// pendingRoomLocked is the most of class that one reservation could take now
+// when it fills its own unmet minimum first.
+func (m *Manager) pendingRoomLocked(class pendingClass) (int64, int64) {
+	unmetBytes, unmetItems := m.minimums.unmet(m.usage, func(other pendingClass) bool {
+		return other != class && protectedBy(class, other)
+	})
+	return int64(m.limits.MaxPendingGlobal) - m.pendingBytes - int64(unmetBytes),
+		int64(m.limits.MaxPendingItemsGlobal) - m.pendingItems - int64(unmetItems)
+}
+
+// sessionRoomLocked is the most of class that one session can reserve now,
+// when unmetCost and unmetItems of its own minimum of class are unmet.
+func (m *Manager) sessionRoomLocked(class pendingClass, unmetCost, unmetItems int) (int64, int64) {
+	freeBytes := int64(m.limits.MaxPendingGlobal) - m.pendingBytes
+	freeItems := int64(m.limits.MaxPendingItemsGlobal) - m.pendingItems
+	if !sessionReservedClass(class) {
+		return m.pendingRoomLocked(class)
+	}
+	unmetBytes, unmetGlobalItems := m.minimums.unmet(m.usage, func(other pendingClass) bool { return protectedBy(class, other) })
+	bytes := int64(unmetCost) + max(0, freeBytes-int64(unmetBytes))
+	items := int64(unmetItems) + max(0, freeItems-int64(unmetGlobalItems))
+	return min(bytes, freeBytes), min(items, freeItems)
 }
 
 // pendingCapacity is the most that class can ever hold in an empty pool.
 func (m *Manager) pendingCapacity(class pendingClass) (int64, int64) {
-	byteLimit, itemLimit := m.pendingBudgetLimits(class)
-	bytes, items := int64(byteLimit), int64(itemLimit)
-	upBytes, upItems, downBytes, downItems := m.directionBudgetLimits()
-	switch class {
-	case pendingUplink:
-		bytes, items = min(bytes, upBytes), min(items, upItems)
-	case pendingDownlink:
-		bytes, items = min(bytes, downBytes), min(items, downItems)
-	case pendingHandoff:
-		marginBytes, marginItems := m.handoffBudgetMargin()
-		bytes, items = min(bytes, downBytes+marginBytes), min(items, downItems+marginItems)
-	}
-	return bytes, items
+	unmetBytes, unmetItems := m.minimums.unmet(classCharges{}, func(other pendingClass) bool {
+		return other != class && protectedBy(class, other)
+	})
+	return int64(m.limits.MaxPendingGlobal - unmetBytes), int64(m.limits.MaxPendingItemsGlobal - unmetItems)
 }
 
-// handoffBudgetMargin is the handoff margin of all sessions.
-func (m *Manager) handoffBudgetMargin() (int64, int64) {
-	bytes, items := handoffMargin(m.limits)
-	return int64(bytes) * int64(m.limits.MaxSessions), int64(items) * int64(m.limits.MaxSessions)
-}
-
-func (m *Manager) fitsPendingLocked(class pendingClass, bytes, items int64) bool {
-	roomBytes, roomItems := m.pendingRoomLocked(class)
-	return bytes <= roomBytes && items <= roomItems
-}
-
-// changePendingBudgetLocked applies a reservation or release. A release
-// passes pendingUplink for an uplink charge and another class otherwise.
-func (m *Manager) changePendingBudgetLocked(byteDelta, itemDelta int, class pendingClass) bool {
-	if byteDelta > 0 || itemDelta > 0 {
-		if byteDelta < 0 || itemDelta < 0 || !m.fitsPendingLocked(class, int64(byteDelta), int64(itemDelta)) {
+// changePendingBudgetLocked applies a reservation or a release.
+func (m *Manager) changePendingBudgetLocked(charge pendingCharge) bool {
+	if charge.cost > 0 || charge.items > 0 {
+		if charge.cost < 0 || charge.items < 0 || !m.fitsPendingLocked(charge) {
 			return false
 		}
 	}
-	m.pendingBytes += int64(byteDelta)
-	m.pendingItems += int64(itemDelta)
-	if isUplinkPendingClass(class) {
-		m.upBytes += int64(byteDelta)
-		m.upItems += int64(itemDelta)
-	}
-	if m.pendingBytes < 0 || m.pendingItems < 0 || m.upBytes < 0 || m.upItems < 0 ||
-		m.upBytes > m.pendingBytes || m.upItems > m.pendingItems {
+	m.pendingBytes += int64(charge.cost)
+	m.pendingItems += int64(charge.items)
+	m.usage.add(charge.class, charge.cost-charge.overCost, charge.items-charge.overItems)
+	usedBytes, usedItems := m.usage.total()
+	if m.pendingBytes < 0 || m.pendingItems < 0 || m.usage.cost[charge.class] < 0 || m.usage.items[charge.class] < 0 ||
+		int64(usedBytes) > m.pendingBytes || int64(usedItems) > m.pendingItems {
 		panic("negative WEB global pending budget")
 	}
-	if byteDelta < 0 || itemDelta < 0 {
+	if charge.cost < 0 || charge.items < 0 {
 		m.signalBudgetWaitersLocked()
 		if m.pendingReleased != nil {
 			close(m.pendingReleased)

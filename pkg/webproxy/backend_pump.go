@@ -155,12 +155,21 @@ func (b *backendStream) open() {
 		b.complete(ErrLimit)
 		return
 	}
+	// One backend write and its queue item fit the backend input minimum.
+	// One output read and its queue item fit the downlink capacity.
+	maxInput := min(RelayDataChunk+256, s.minimums.cost[pendingBackendInput]-queueItemCost)
+	outputCapacity, _ := classCapacity(s.limits.MaxPendingPerSession, s.limits.MaxPendingItemsPerSession, s.minimums, pendingDownlink)
+	if s.manager != nil {
+		globalCapacity, _ := s.manager.pendingCapacity(pendingDownlink)
+		outputCapacity = int(min(int64(outputCapacity), globalCapacity))
+	}
+	maxOutput := min(MaxFramePayload+RelayDataChunk, headroom/2, outputCapacity-queueItemCost)
 	ctx, cancel := context.WithTimeout(b.ctx, s.timeouts.BackendDial)
 	options := BackendOpenOptions{
 		Context: ctx, Owner: s.owner, ClientIP: s.clientIP,
 		Network: s.backendNet, Address: s.backend,
-		MaxInputBytes:  min(RelayDataChunk+256, headroom/2),
-		MaxOutputBytes: min(MaxFramePayload+RelayDataChunk, headroom/2),
+		MaxInputBytes:  maxInput,
+		MaxOutputBytes: maxOutput,
 		MaxInputItems:  512, MaxOutputItems: 512,
 		InputBudget: b.queueBudget(true), OutputBudget: b.queueBudget(false),
 		Notify:   s.scheduleBackendPump,
@@ -254,11 +263,11 @@ func (b *backendStream) queueBudget(input bool) BackendBudget {
 			if input {
 				b.inputCost -= cost
 				b.inputItems -= items
-				s.releaseUpPendingLocked(cost, items)
+				s.releasePendingLocked(pendingBackendInput, cost, items)
 			} else {
 				b.outputCost -= cost
 				b.outputItems -= items
-				s.releasePendingLocked(cost, items)
+				s.releasePendingLocked(pendingDownlink, cost, items)
 			}
 		},
 	}
@@ -338,6 +347,12 @@ func (b *backendStream) pumpRead(backend Backend) (bool, error) {
 		s.mu.Unlock()
 		return false, nil
 	}
+	// Move what fits now across sessions too: a full frame could wait for
+	// shared space while the handoff minimum is free. Without room for one
+	// byte, one byte still tries, so that its failure registers a waiter
+	// for a release of another session.
+	globalCost, _ := s.globalRoomLocked(pendingHandoff)
+	allowance = max(1, min(allowance, globalCost-FrameHeaderSize-queueItemCost))
 	// Reserve the destination before TryRead can release source ownership.
 	// The handoff partition prevents a full ordinary queue from blocking this
 	// ownership transfer. The reservation follows the encoded frame afterward.
@@ -352,18 +367,18 @@ func (b *backendStream) pumpRead(backend Backend) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if n < 0 || n > allowance {
-		s.releasePendingLocked(cost, 1)
+		s.releasePendingLocked(pendingHandoff, cost, 1)
 		return false, errors.New("WEB backend returned invalid read count")
 	}
 	if s.closed || s.streams[b.id] != state {
 		// closeLocked released this carrier-owned reservation already.
 		if !s.closed {
-			s.releasePendingLocked(cost, 1)
+			s.releasePendingLocked(pendingHandoff, cost, 1)
 		}
 		return false, ErrClosed
 	}
 	if n == 0 {
-		s.releasePendingQuietLocked(cost, 1)
+		s.releasePendingQuietLocked(pendingHandoff, cost, 1)
 		return false, err
 	}
 	encoded[0] = byte(FrameData)
@@ -376,12 +391,12 @@ func (b *backendStream) pumpRead(backend Backend) (bool, error) {
 		lane = s.carrierLanes[b.id]
 	}
 	if lane == nil {
-		s.releasePendingLocked(cost, 1)
+		s.releasePendingLocked(pendingHandoff, cost, 1)
 		return false, ErrClosed
 	}
 	// Cost includes the retained capacity even when the read fills only a
 	// prefix. It is released with the frame, never with a shortened slice.
-	lane.pendingFrames = append(lane.pendingFrames, queuedFrame{encoded: encoded[:FrameHeaderSize+n], frameType: FrameData, streamID: b.id, cost: cost})
+	lane.pendingFrames = append(lane.pendingFrames, queuedFrame{encoded: encoded[:FrameHeaderSize+n], frameType: FrameData, streamID: b.id, cost: cost, class: pendingHandoff})
 	state.sendCredit -= uint64(n)
 	s.signalPollLocked(lane)
 	if errors.Is(err, io.EOF) {

@@ -130,7 +130,7 @@ func (s *Session) releaseHTTPApplicationPoolLocked() {
 	pool.cost, pool.items, pool.targetCost, pool.targetItems = 0, 0, 0, 0
 	s.carrierOwnedCost -= cost
 	s.carrierOwnedItems -= items
-	s.releaseUpPendingLocked(cost, items)
+	s.releasePendingLocked(pendingUplink, cost, items)
 }
 
 // Only HTTP bodies/escrow and backend source writes were acquired from the
@@ -152,7 +152,7 @@ func (s *Session) releaseUplinkPendingQuietLocked(cost, items int) {
 	pool.items += refillItems
 	s.carrierOwnedCost += refillCost
 	s.carrierOwnedItems += refillItems
-	s.releaseUpPendingQuietLocked(cost-refillCost, items-refillItems)
+	s.releasePendingQuietLocked(pendingUplink, cost-refillCost, items-refillItems)
 	if refillCost != 0 || refillItems != 0 {
 		s.notifyBudgetLocked()
 	}
