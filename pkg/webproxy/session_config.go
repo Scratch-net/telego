@@ -277,6 +277,12 @@ func pendingControlReserve(limits Limits) (int, int, bool) {
 	}
 	costPerItem := queueItemCost + FrameHeaderSize + 4
 	cost, ok := checkedMulInt(items, costPerItem)
+	if !ok {
+		return 0, 0, false
+	}
+	// A control frame in a sent batch keeps only its bytes, and a streamed
+	// response can append up to one batch of them.
+	cost, ok = checkedAddInt(cost, min(MaxBatchFrames*(FrameHeaderSize+4), limits.CarrierBatchBytes))
 	return cost, items, ok
 }
 

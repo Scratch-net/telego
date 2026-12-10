@@ -392,8 +392,9 @@ func TestSessionStreamDialAndPendingLimits(t *testing.T) {
 			config.Limits.CarrierBatchBytes = 512
 			config.Limits.MaxBodyBytes = 1024
 			config.Limits.MaxStreamsPerSession = 1
-			config.Limits.MaxPendingPerSession = 8000
-			config.Limits.MaxPendingGlobal = 11000
+			// The control reserve includes one batch of sent control bytes.
+			config.Limits.MaxPendingPerSession = 8000 + 512
+			config.Limits.MaxPendingGlobal = 11000 + 2*512
 			config.Limits.MaxPendingItemsPerSession = 100
 			config.Limits.MaxPendingItemsGlobal = 100
 			config.Limits.MaxSessions = 2
@@ -1061,10 +1062,11 @@ func TestManagerClassMinimumsHold(t *testing.T) {
 		config.BackendFactory = func(BackendOpenOptions) (Backend, error) { return nil, ErrClosed }
 		config.Limits.MaxSessions = sessions
 		config.Limits.MaxStreamsPerSession = 8
+		// The global budget binds long before the sessions do.
 		config.Limits.MaxPendingPerSession = 4 << 20
-		config.Limits.MaxPendingGlobal = 8 << 20
-		config.Limits.MaxPendingItemsPerSession = 2048
-		config.Limits.MaxPendingItemsGlobal = 4096
+		config.Limits.MaxPendingGlobal = 5 << 20
+		config.Limits.MaxPendingItemsPerSession = 8192
+		config.Limits.MaxPendingItemsGlobal = 10240
 		config.Limits.MaxBodyBytes = 64 << 10
 		config.Limits.CarrierBatchBytes = 64 << 10
 	}, nil)
@@ -1087,11 +1089,13 @@ func TestManagerClassMinimumsHold(t *testing.T) {
 	for seed := range uint64(4) {
 		random := rand.New(rand.NewPCG(seed, seed))
 		var held []budgetWalkCharge
-		guaranteed := 0
+		guaranteed, pressure := 0, 0
 		for step := range 20_000 {
 			session := all[random.IntN(sessions)]
 			session.mu.Lock()
-			if len(held) != 0 && random.IntN(3) == 0 {
+			// Release less often than the session walk, so that the global
+			// budget stays nearly full.
+			if len(held) != 0 && random.IntN(5) == 0 {
 				index := random.IntN(len(held))
 				charge := held[index]
 				held[index] = held[len(held)-1]
@@ -1107,33 +1111,42 @@ func TestManagerClassMinimumsHold(t *testing.T) {
 
 			lock()
 			m.mu.Lock()
-			failure := checkBudgetWalk(m, all)
+			failure, checked := checkBudgetWalk(m, all)
+			// Count steps where the space that sessions share is nearly gone.
+			unmetBytes, _ := m.minimums.unmet(m.usage, func(pendingClass) bool { return true })
+			if int64(m.limits.MaxPendingGlobal)-m.pendingBytes-int64(unmetBytes) < int64(m.limits.MaxPendingGlobal)/100 {
+				pressure++
+			}
 			m.mu.Unlock()
 			unlock()
 			if failure != "" {
 				t.Fatalf("seed %d step %d: %s", seed, step, failure)
 			}
-			guaranteed++
+			if checked {
+				guaranteed++
+			}
 		}
 		lock()
 		for _, charge := range held {
 			charge.session.releasePendingLocked(charge.class, charge.cost, charge.items)
 		}
 		unlock()
-		if guaranteed == 0 {
-			t.Fatalf("seed %d: no step was checked", seed)
+		if guaranteed < 1000 || pressure < 500 {
+			t.Fatalf("seed %d: %d steps checked, %d steps without shared global space", seed, guaranteed, pressure)
 		}
 	}
 }
 
 // checkBudgetWalk checks the budget model of manager m and its sessions
-// all, which the caller locks, and describes the first violation.
-func checkBudgetWalk(m *Manager, all []*Session) string {
+// all, which the caller locks. It describes the first violation, and reports
+// whether any session had control within its reserve, so that its minimums
+// were checked.
+func checkBudgetWalk(m *Manager, all []*Session) (string, bool) {
 	var want classCharges
 	wantBytes, wantItems := 0, 0
 	for _, session := range all {
 		if session.pendingCost > session.limits.MaxPendingPerSession || session.pendingItems > session.limits.MaxPendingItemsPerSession {
-			return fmt.Sprintf("session pending %d/%d over its limit", session.pendingCost, session.pendingItems)
+			return fmt.Sprintf("session pending %d/%d over its limit", session.pendingCost, session.pendingItems), false
 		}
 		wantBytes += session.pendingCost
 		wantItems += session.pendingItems
@@ -1146,15 +1159,17 @@ func checkBudgetWalk(m *Manager, all []*Session) string {
 		}
 	}
 	if m.pendingBytes != int64(wantBytes) || m.pendingItems != int64(wantItems) || m.usage != want {
-		return fmt.Sprintf("global ledger %d/%d %+v, sessions %d/%d %+v", m.pendingBytes, m.pendingItems, m.usage, wantBytes, wantItems, want)
+		return fmt.Sprintf("global ledger %d/%d %+v, sessions %d/%d %+v", m.pendingBytes, m.pendingItems, m.usage, wantBytes, wantItems, want), false
 	}
 	if m.pendingBytes > int64(m.limits.MaxPendingGlobal) || m.pendingItems > int64(m.limits.MaxPendingItemsGlobal) {
-		return fmt.Sprintf("global pending %d/%d over its limit", m.pendingBytes, m.pendingItems)
+		return fmt.Sprintf("global pending %d/%d over its limit", m.pendingBytes, m.pendingItems), false
 	}
+	checked := false
 	for index, session := range all {
 		if !controlWithinReserve(session) {
 			continue
 		}
+		checked = true
 		for class := range pendingClassCount {
 			if !sessionReservedClass(pendingClass(class)) {
 				continue
@@ -1168,11 +1183,11 @@ func checkBudgetWalk(m *Manager, all []*Session) string {
 				return fmt.Sprintf("session %d class %d cannot reserve its unmet minimum %d/%d (session room %d/%d, global free %d/%d, reserved unmet %d/%d, global usage %+v, sessions %+v %+v %+v)",
 					index, class, unmetCost, unmetItems, room, roomItems,
 					int64(m.limits.MaxPendingGlobal)-m.pendingBytes, int64(m.limits.MaxPendingItemsGlobal)-m.pendingItems,
-					unmetBytes, unmetGlobalItems, m.usage, all[0].usage, all[1].usage, all[2].usage)
+					unmetBytes, unmetGlobalItems, m.usage, all[0].usage, all[1].usage, all[2].usage), false
 			}
 		}
 	}
-	return ""
+	return "", checked
 }
 
 // TestManagerControlFloodKeepsOtherSessionReserves lets one session queue

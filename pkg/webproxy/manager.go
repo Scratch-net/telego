@@ -120,8 +120,12 @@ type Manager struct {
 	pendingItems   int64
 	// usage splits pendingBytes and pendingItems by class, without the parts
 	// of session reserved classes beyond a session minimum.
-	usage                   classCharges
-	pendingReleased         chan struct{} // closed by the next release; nil without a waiter
+	usage           classCharges
+	pendingReleased chan struct{} // closed by the next release; nil without a waiter
+	// draining counts finished sessions that still hold charges, such as a
+	// response that is still being written. They count against MaxSessions,
+	// because the global class minimums cover MaxSessions sessions.
+	draining                int
 	httpUpDiscards          int
 	httpUpDiscardLimit      int
 	httpUpDiscardPerSession int
@@ -330,7 +334,7 @@ func (a *BootstrapAuthorization) create(clientIP string, body []byte, owner gnet
 	if m.backendFactory != nil && owner == nil {
 		return CreateResult{}, ErrProtocol
 	}
-	if len(m.sessions) >= m.limits.MaxSessions {
+	if len(m.sessions)+m.draining >= m.limits.MaxSessions {
 		m.recordBackpressure(carrierOperationCreate)
 		return CreateResult{}, ErrLimit
 	}
@@ -689,11 +693,16 @@ func (m *Manager) pendingReleaseWaitLocked() <-chan struct{} {
 }
 
 func (m *Manager) sessionFinished(key sessionBearer, session *Session, reason sessionCloseReason) {
+	session.mu.Lock()
 	m.mu.Lock()
 	if m.sessions[key.prefix()] == session {
 		delete(m.sessions, key.prefix())
 		m.rememberClosedTokenLocked(key, time.Now().Add(m.timeouts.BootstrapLifetime))
 		m.closedTokens[key.prefix()].diagnostic = session.diagnostic
+		if session.pendingCost != 0 || session.pendingItems != 0 {
+			session.drainHeld = true
+			m.draining++
+		}
 	}
 	for bootstrapKey, entry := range m.bootstraps {
 		if entry.session == session {
@@ -701,6 +710,7 @@ func (m *Manager) sessionFinished(key sessionBearer, session *Session, reason se
 		}
 	}
 	m.mu.Unlock()
+	session.mu.Unlock()
 	if reason < sessionCloseReasonCount {
 		m.sessionsClosed[reason].Add(1)
 	}

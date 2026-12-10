@@ -165,7 +165,10 @@ type Session struct {
 	pendingCost  int
 	pendingItems int
 	// usage splits pendingCost and pendingItems by class.
-	usage          classCharges
+	usage classCharges
+	// drainHeld marks a finished session that Manager counts as draining
+	// until its last charge is released.
+	drainHeld      bool
 	closed         bool
 	closeReason    sessionCloseReason
 	lastActivity   time.Time
@@ -1544,6 +1547,19 @@ func (s *Session) pendingRoomLocked(class pendingClass) (int, int) {
 	return cost - unmetCost, items - unmetItems
 }
 
+// takeFrameChargeLocked moves the charge of a queued frame into a batch. A
+// control frame in a batch keeps only its bytes, because it is no longer a
+// queue item: a streamed response can append many WINDOW frames, and they
+// must not use the control reserve that queued frames need.
+func (s *Session) takeFrameChargeLocked(frame *queuedFrame, charges *classCharges) {
+	if frame.class != pendingControl {
+		charges.add(frame.class, frame.cost, 1)
+		return
+	}
+	charges.add(pendingControl, len(frame.encoded), 0)
+	s.releasePendingQuietLocked(pendingControl, frame.cost-len(frame.encoded), 1)
+}
+
 // globalRoomLocked is what class can reserve now across all sessions for
 // this session, or the session room without a manager.
 func (s *Session) globalRoomLocked(class pendingClass) (int, int) {
@@ -1624,6 +1640,12 @@ func (s *Session) releasePendingQuietLocked(class pendingClass, cost, items int)
 	if s.budget != nil {
 		s.budget(charge)
 	}
+	if s.drainHeld && s.pendingCost == 0 && s.pendingItems == 0 {
+		s.drainHeld = false
+		s.manager.mu.Lock()
+		s.manager.draining--
+		s.manager.mu.Unlock()
+	}
 	s.notifyBudgetLocked()
 }
 
@@ -1661,9 +1683,10 @@ func (s *Session) takeDownFramesLocked(lane *carrierLane, byteLimit, frameLimit 
 			break
 		}
 		size += next
-		charges.add(lane.pendingFrames[count].class, lane.pendingFrames[count].cost, 1)
+		s.takeFrameChargeLocked(&lane.pendingFrames[count], &charges)
 		count++
 	}
+	s.scheduleBackendPumpLocked()
 	body := make([]byte, 0, size)
 	for index := range count {
 		frame := lane.pendingFrames[index]

@@ -85,8 +85,9 @@ func (s *Session) takeFairDownBatchLocked(lane *carrierLane, byteLimit int) down
 	var charges classCharges
 	for _, index := range order {
 		body = append(body, pending[index].encoded...)
-		charges.add(pending[index].class, pending[index].cost, 1)
+		s.takeFrameChargeLocked(&pending[index], &charges)
 	}
+	s.scheduleBackendPumpLocked()
 	kept := pending[:0]
 	for index := range pending {
 		if !taken[index] {
