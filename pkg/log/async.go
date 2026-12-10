@@ -92,6 +92,13 @@ func (w *asyncWriter) Shutdown(ctx context.Context) error {
 	if !w.closed {
 		w.closed = true
 		go func() {
+			// The diode consumer stops when it finds the queue empty and then
+			// sees the canceled context. Records queued between those two
+			// checks would be lost, so cancel only after the consumer has
+			// taken every accepted record. Closed writers accept no more.
+			for w.pending.Load() > 0 {
+				time.Sleep(time.Millisecond)
+			}
 			w.closeErr = w.queue.Close()
 			close(w.done)
 		}()
