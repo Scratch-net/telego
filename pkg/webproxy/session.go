@@ -1551,13 +1551,16 @@ func (s *Session) pendingRoomLocked(class pendingClass) (int, int) {
 // control frame in a batch keeps only its bytes, because it is no longer a
 // queue item: a streamed response can append many WINDOW frames, and they
 // must not use the control reserve that queued frames need.
-func (s *Session) takeFrameChargeLocked(frame *queuedFrame, charges *classCharges) {
+// It reports whether it released a charge, after which the caller schedules
+// the backend pump.
+func (s *Session) takeFrameChargeLocked(frame *queuedFrame, charges *classCharges) bool {
 	if frame.class != pendingControl {
 		charges.add(frame.class, frame.cost, 1)
-		return
+		return false
 	}
 	charges.add(pendingControl, len(frame.encoded), 0)
 	s.releasePendingQuietLocked(pendingControl, frame.cost-len(frame.encoded), 1)
+	return true
 }
 
 // globalRoomLocked is what class can reserve now across all sessions for
@@ -1677,16 +1680,19 @@ func (s *Session) takeDownFramesLocked(lane *carrierLane, byteLimit, frameLimit 
 	size := 0
 	var charges classCharges
 	count := 0
+	released := false
 	for count < len(lane.pendingFrames) && count < frameLimit {
 		next := len(lane.pendingFrames[count].encoded)
 		if (count != 0 || mustFit) && size+next > byteLimit {
 			break
 		}
 		size += next
-		s.takeFrameChargeLocked(&lane.pendingFrames[count], &charges)
+		released = s.takeFrameChargeLocked(&lane.pendingFrames[count], &charges) || released
 		count++
 	}
-	s.scheduleBackendPumpLocked()
+	if released {
+		s.scheduleBackendPumpLocked()
+	}
 	body := make([]byte, 0, size)
 	for index := range count {
 		frame := lane.pendingFrames[index]

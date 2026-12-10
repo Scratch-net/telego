@@ -981,6 +981,7 @@ To disable diagnostics, set `diagnostics = false`. Then restart Telego.
 | `telego_log_dropped_messages_total` | Counter | Log events dropped when the queue is full or shutdown has started. This metric has no labels. |
 | `telego_web_websocket_connections_active` | Gauge | Active WEB WebSocket carrier connections. This metric has no labels. |
 | `telego_web_sessions_active` | Gauge | Active WEB sessions |
+| `telego_web_sessions_draining` | Gauge | Closed WEB sessions that still hold budget, for example for a response that is still being written. They count against the session limit until they release it. |
 | `telego_web_streams_active` | Gauge | Active WEB backend streams |
 | `telego_web_backend_dials_active` | Gauge | WEB backend dials in progress |
 | `telego_web_pending_bytes` | Gauge | Bytes charged to WEB pending queues |

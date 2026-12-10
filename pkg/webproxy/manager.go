@@ -72,13 +72,17 @@ type closedToken struct {
 
 // Capacity is a point-in-time view of the manager's bounded resources.
 type Capacity struct {
-	Bootstraps   int
-	Sessions     int
-	ClosedTokens int
-	Streams      int
-	BackendDials int
-	PendingBytes int64
-	PendingItems int64
+	Bootstraps int
+	Sessions   int
+	// DrainingSessions are closed sessions that still hold budget, such as
+	// a response that is still being written. They count against
+	// MaxSessions until they release it.
+	DrainingSessions int
+	ClosedTokens     int
+	Streams          int
+	BackendDials     int
+	PendingBytes     int64
+	PendingItems     int64
 }
 
 // Manager owns WEB bootstrap tokens, authenticated sessions, and process-wide
@@ -498,13 +502,14 @@ func (m *Manager) Capacity() Capacity {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return Capacity{
-		Bootstraps:   len(m.bootstraps),
-		Sessions:     len(m.sessions),
-		ClosedTokens: len(m.closedTokens),
-		Streams:      m.streams,
-		BackendDials: m.dials,
-		PendingBytes: m.pendingBytes,
-		PendingItems: m.pendingItems,
+		Bootstraps:       len(m.bootstraps),
+		Sessions:         len(m.sessions),
+		DrainingSessions: m.draining,
+		ClosedTokens:     len(m.closedTokens),
+		Streams:          m.streams,
+		BackendDials:     m.dials,
+		PendingBytes:     m.pendingBytes,
+		PendingItems:     m.pendingItems,
 	}
 }
 

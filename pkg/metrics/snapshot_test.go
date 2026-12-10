@@ -36,7 +36,7 @@ func (p *changingMetricsProvider) RuntimeStats() webproxy.RuntimeStats {
 	return webproxy.RuntimeStats{
 		WebSocketsActive: value,
 		Capacity: webproxy.Capacity{
-			Sessions: int(value), Streams: int(value), BackendDials: int(value),
+			Sessions: int(value), DrainingSessions: int(value), Streams: int(value), BackendDials: int(value),
 			PendingBytes: value, PendingItems: value,
 		},
 		SessionsCreated: uint64(value),
@@ -168,6 +168,7 @@ func checkSnapshotSamples(t *testing.T, content, expected string) {
 		{
 			{"telego_web_websocket_connections_active", ""},
 			{"telego_web_sessions_active", ""},
+			{"telego_web_sessions_draining", ""},
 			{"telego_web_streams_active", ""},
 			{"telego_web_backend_dials_active", ""},
 			{"telego_web_pending_bytes", ""},

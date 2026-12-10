@@ -136,10 +136,14 @@ func TestStreamedDownloadKeepsControlWithinReserve(t *testing.T) {
 						usage.items[pendingControl], session.minimums.cost[pendingControl], session.minimums.items[pendingControl])
 				}
 			}
-			// The next upload waits for the backend, and other sessions fill
-			// the global budget.
+			// Other sessions fill the global budget. The partial-write case
+			// also queues an upload that waits for the backend. A backend
+			// close would release such a write before its CLOSE frame, and
+			// hide a CLOSE frame that does not fit.
 			gate.Store(false)
-			upload(sequence)
+			if !closeBackend {
+				upload(sequence)
+			}
 			app.manager.mu.Lock()
 			for _, class := range []pendingClass{pendingUplink, pendingDownlink} {
 				bytes, items := app.manager.pendingRoomLocked(class)
@@ -196,7 +200,10 @@ func TestDrainingSessionCountsAgainstMaxSessions(t *testing.T) {
 		t.Fatalf("poll: %v", err)
 	}
 	draining.Close()
-	eventually(t, 2*time.Second, func() bool { return manager.Capacity().Sessions == 0 })
+	eventually(t, 2*time.Second, func() bool {
+		capacity := manager.Capacity()
+		return capacity.Sessions == 0 && capacity.DrainingSessions == 1
+	})
 	createTestSession(t, manager, profiles[0])
 	bootstrap, err := manager.IssueBootstrap(profiles[1].Capability(), "192.0.2.1")
 	if err != nil {
@@ -207,5 +214,8 @@ func TestDrainingSessionCountsAgainstMaxSessions(t *testing.T) {
 		t.Fatalf("create beside a draining session: %v, want ErrLimit", err)
 	}
 	lease.Release()
+	if draining := manager.Capacity().DrainingSessions; draining != 0 {
+		t.Fatalf("draining sessions after the release = %d", draining)
+	}
 	createTestSession(t, manager, profiles[1])
 }

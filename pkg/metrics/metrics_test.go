@@ -266,6 +266,7 @@ func TestMetricsIntegration(t *testing.T) {
 		`telego_connection_closes_total{otel_scope_name="telego",otel_scope_schema_url="",otel_scope_version="",reason="relay_stall_downlink"} 4`,
 		"telego_web_websocket_connections_active",
 		"telego_web_sessions_active",
+		"telego_web_sessions_draining",
 		"telego_web_streams_active",
 		"telego_web_backend_dials_active",
 		"telego_web_pending_bytes",

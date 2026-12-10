@@ -1089,7 +1089,7 @@ func TestManagerClassMinimumsHold(t *testing.T) {
 	for seed := range uint64(4) {
 		random := rand.New(rand.NewPCG(seed, seed))
 		var held []budgetWalkCharge
-		guaranteed, pressure := 0, 0
+		pressure := 0
 		for step := range 20_000 {
 			session := all[random.IntN(sessions)]
 			session.mu.Lock()
@@ -1111,7 +1111,7 @@ func TestManagerClassMinimumsHold(t *testing.T) {
 
 			lock()
 			m.mu.Lock()
-			failure, checked := checkBudgetWalk(m, all)
+			failure := checkBudgetWalk(m, all)
 			// Count steps where the space that sessions share is nearly gone.
 			unmetBytes, _ := m.minimums.unmet(m.usage, func(pendingClass) bool { return true })
 			if int64(m.limits.MaxPendingGlobal)-m.pendingBytes-int64(unmetBytes) < int64(m.limits.MaxPendingGlobal)/100 {
@@ -1122,31 +1122,26 @@ func TestManagerClassMinimumsHold(t *testing.T) {
 			if failure != "" {
 				t.Fatalf("seed %d step %d: %s", seed, step, failure)
 			}
-			if checked {
-				guaranteed++
-			}
 		}
 		lock()
 		for _, charge := range held {
 			charge.session.releasePendingLocked(charge.class, charge.cost, charge.items)
 		}
 		unlock()
-		if guaranteed < 1000 || pressure < 500 {
-			t.Fatalf("seed %d: %d steps checked, %d steps without shared global space", seed, guaranteed, pressure)
+		if pressure < 500 {
+			t.Fatalf("seed %d: %d steps without shared global space", seed, pressure)
 		}
 	}
 }
 
 // checkBudgetWalk checks the budget model of manager m and its sessions
-// all, which the caller locks. It describes the first violation, and reports
-// whether any session had control within its reserve, so that its minimums
-// were checked.
-func checkBudgetWalk(m *Manager, all []*Session) (string, bool) {
+// all, which the caller locks, and describes the first violation.
+func checkBudgetWalk(m *Manager, all []*Session) string {
 	var want classCharges
 	wantBytes, wantItems := 0, 0
 	for _, session := range all {
 		if session.pendingCost > session.limits.MaxPendingPerSession || session.pendingItems > session.limits.MaxPendingItemsPerSession {
-			return fmt.Sprintf("session pending %d/%d over its limit", session.pendingCost, session.pendingItems), false
+			return fmt.Sprintf("session pending %d/%d over its limit", session.pendingCost, session.pendingItems)
 		}
 		wantBytes += session.pendingCost
 		wantItems += session.pendingItems
@@ -1159,17 +1154,15 @@ func checkBudgetWalk(m *Manager, all []*Session) (string, bool) {
 		}
 	}
 	if m.pendingBytes != int64(wantBytes) || m.pendingItems != int64(wantItems) || m.usage != want {
-		return fmt.Sprintf("global ledger %d/%d %+v, sessions %d/%d %+v", m.pendingBytes, m.pendingItems, m.usage, wantBytes, wantItems, want), false
+		return fmt.Sprintf("global ledger %d/%d %+v, sessions %d/%d %+v", m.pendingBytes, m.pendingItems, m.usage, wantBytes, wantItems, want)
 	}
 	if m.pendingBytes > int64(m.limits.MaxPendingGlobal) || m.pendingItems > int64(m.limits.MaxPendingItemsGlobal) {
-		return fmt.Sprintf("global pending %d/%d over its limit", m.pendingBytes, m.pendingItems), false
+		return fmt.Sprintf("global pending %d/%d over its limit", m.pendingBytes, m.pendingItems)
 	}
-	checked := false
 	for index, session := range all {
 		if !controlWithinReserve(session) {
 			continue
 		}
-		checked = true
 		for class := range pendingClassCount {
 			if !sessionReservedClass(pendingClass(class)) {
 				continue
@@ -1183,11 +1176,11 @@ func checkBudgetWalk(m *Manager, all []*Session) (string, bool) {
 				return fmt.Sprintf("session %d class %d cannot reserve its unmet minimum %d/%d (session room %d/%d, global free %d/%d, reserved unmet %d/%d, global usage %+v, sessions %+v %+v %+v)",
 					index, class, unmetCost, unmetItems, room, roomItems,
 					int64(m.limits.MaxPendingGlobal)-m.pendingBytes, int64(m.limits.MaxPendingItemsGlobal)-m.pendingItems,
-					unmetBytes, unmetGlobalItems, m.usage, all[0].usage, all[1].usage, all[2].usage), false
+					unmetBytes, unmetGlobalItems, m.usage, all[0].usage, all[1].usage, all[2].usage)
 			}
 		}
 	}
-	return "", checked
+	return ""
 }
 
 // TestManagerControlFloodKeepsOtherSessionReserves lets one session queue

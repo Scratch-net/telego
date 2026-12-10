@@ -682,6 +682,12 @@ func registerWebMetrics(meter metric.Meter, provider WebStatsProvider) {
 	group.add(func(observer metric.Observer, collected webproxy.RuntimeStats) {
 		observer.ObserveInt64(sessions, int64(collected.Capacity.Sessions))
 	}, sessions)
+	drainingSessions, _ := meter.Int64ObservableGauge("telego_web_sessions_draining",
+		metric.WithDescription("Closed WEB relay sessions that still hold budget"),
+	)
+	group.add(func(observer metric.Observer, collected webproxy.RuntimeStats) {
+		observer.ObserveInt64(drainingSessions, int64(collected.Capacity.DrainingSessions))
+	}, drainingSessions)
 	streams, _ := meter.Int64ObservableGauge("telego_web_streams_active",
 		metric.WithDescription("Active WEB backend streams"),
 	)
