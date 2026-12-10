@@ -85,9 +85,5 @@ release:
   draft: false
   prerelease: auto
   mode: keep-existing
-  header: |
-    ## TeleGO {{ .Tag }}
-
-    High-performance Telegram MTProxy with TLS fronting.
   footer: |
     **Full Changelog**: https://github.com/Scratch-net/telego/compare/{{ .PreviousTag }}...{{ .Tag }}
